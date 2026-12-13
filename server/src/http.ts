@@ -44,6 +44,15 @@ export interface HttpDeps {
    * code-email sender.
    */
   identity?: Identity;
+  /**
+   * The pipeline hook (Task 9): invoked once per take as it flips
+   * open → finalizing — from a client finish or the silence backstop —
+   * so processing starts immediately instead of waiting for the
+   * worker's 5 s poll. index.ts wraps the dispatch with the error
+   * containment (a throwing or rejecting processTake must never escape
+   * into the finish route's 202); the default stays Task 4's no-op.
+   */
+  onFinalize?: (take: TakeRow) => void;
 }
 
 export interface Servers {
@@ -128,7 +137,7 @@ const CONTENT_TYPES: Readonly<Record<string, string>> = {
  */
 export function createHttpServer(deps: HttpDeps): Servers {
   const limiter = new RateLimiter(REQUESTS_PER_MINUTE, RATE_WINDOW_MS);
-  const ingest = createIngest({ db: deps.db, dataDir: deps.dataDir });
+  const ingest = createIngest({ db: deps.db, dataDir: deps.dataDir, onFinalize: deps.onFinalize });
   const identity = deps.identity ?? createIdentity({ db: deps.db, cfg: deps.cfg });
   const router = new Router()
     .add("GET", "/r/:token", (req, res, params) => {

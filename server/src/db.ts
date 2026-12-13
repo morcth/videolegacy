@@ -146,6 +146,26 @@ const MIGRATIONS: readonly Migration[] = [
       );
     `,
   },
+  {
+    id: 6,
+    name: "pipeline_events",
+    // Task 9 (spec §6.4), additive: the per-take event log the pipeline
+    // writes (failed-probe, failed-normalize, empty-take, …) — the
+    // durable record the digest and admin page read. `at` uses the SQL
+    // default like chunk_journal's accepted_at: events are operator
+    // telemetry, not liveness the clock seam must control.
+    sql: `
+      CREATE TABLE events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        take_id TEXT NOT NULL REFERENCES takes(id),
+        kind TEXT NOT NULL,
+        detail TEXT,
+        at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      );
+
+      CREATE INDEX idx_events_take ON events(take_id, id);
+    `,
+  },
 ];
 
 interface TokenRow {
@@ -211,6 +231,21 @@ export interface RecoveryRow {
   locked_until: string | null;
 }
 
+/**
+ * One pipeline event (Task 9, spec §6.4's per-take event log): what the
+ * pipeline did or failed to do with a take — `failed-probe`,
+ * `failed-normalize`, `empty-take`, `failed-upload`, `failed-share`,
+ * `failed-sidecar`, `notify-failed`. `detail` is operator-facing context
+ * (error text, byte counts), never plain-language user copy.
+ */
+export interface EventRow {
+  id: number;
+  take_id: string;
+  kind: string;
+  detail: string | null;
+  at: string;
+}
+
 interface Statements {
   createPerson: Database.Statement;
   getPerson: Database.Statement;
@@ -243,6 +278,13 @@ interface Statements {
   bumpRecoveryAttempts: Database.Statement;
   setRecoveryLockout: Database.Statement;
   deleteRecoveryCode: Database.Statement;
+  claimTakeForPipeline: Database.Statement;
+  setTakeStatus: Database.Statement;
+  setTakeWatchUrl: Database.Statement;
+  backfillTakeDuration: Database.Statement;
+  listTakesByStatus: Database.Statement;
+  insertEvent: Database.Statement;
+  listEventsForTake: Database.Statement;
 }
 
 function toPerson(row: PersonRow): Person {
@@ -384,6 +426,26 @@ export class Db {
         "UPDATE recovery_codes SET locked_until = ? WHERE person_id = ?",
       ),
       deleteRecoveryCode: this.db.prepare("DELETE FROM recovery_codes WHERE person_id = ?"),
+      claimTakeForPipeline: this.db.prepare(
+        "UPDATE takes SET status = 'staged' WHERE id = ? AND status = 'finalizing'",
+      ),
+      setTakeStatus: this.db.prepare("UPDATE takes SET status = ? WHERE id = ?"),
+      setTakeWatchUrl: this.db.prepare("UPDATE takes SET watch_url = ? WHERE id = ?"),
+      backfillTakeDuration: this.db.prepare(
+        "UPDATE takes SET duration = ? WHERE id = ? AND duration IS NULL",
+      ),
+      listTakesByStatus: this.db.prepare(`
+        SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url, last_seen_at, duration
+        FROM takes
+        WHERE status = ?
+        ORDER BY started_at
+      `),
+      insertEvent: this.db.prepare(
+        "INSERT INTO events (take_id, kind, detail) VALUES (?, ?, ?)",
+      ),
+      listEventsForTake: this.db.prepare(
+        "SELECT id, take_id, kind, detail, at FROM events WHERE take_id = ? ORDER BY id",
+      ),
     };
   }
 
@@ -426,6 +488,15 @@ export class Db {
       slug,
       revoked: 0,
     });
+  }
+
+  /**
+   * The person row by id, or undefined. The pipeline's lookup (whose
+   * remote paths and emails need the person), and the admin page's.
+   */
+  getPerson(id: number): Person | undefined {
+    const row = this.stmt.getPerson.get(id) as PersonRow | undefined;
+    return row === undefined ? undefined : toPerson(row);
   }
 
   /**
@@ -587,6 +658,65 @@ export class Db {
       throw new Error(`finalizeTake: take ${takeId} vanished after update`);
     }
     return stored;
+  }
+
+  /**
+   * The pipeline's claim (Task 9): finalizing → staged, atomically. The
+   * guard is the durable single-flight — only one claimer wins, so the
+   * onFinalize hook and the worker's poll can race without double
+   * processing, and a completed take (saved/failed) can never re-enter.
+   * Returns the claimed row, or undefined when the take was not in
+   * `finalizing` (unknown, already claimed, or already terminal — all
+   * honestly no-ops for the caller).
+   */
+  claimTakeForPipeline(takeId: string): TakeRow | undefined {
+    const info = this.stmt.claimTakeForPipeline.run(takeId);
+    if (info.changes === 0) {
+      return undefined;
+    }
+    const stored = this.getTake(takeId);
+    if (stored === undefined) {
+      throw new Error(`claimTakeForPipeline: take ${takeId} vanished after update`);
+    }
+    return stored;
+  }
+
+  /**
+   * A pipeline progress transition (staged → normalizing → uploading →
+   * saved | failed). Unguarded by design: the claim is the serialization
+   * point, and only the single-flight holder of a take reaches here.
+   */
+  setTakeStatus(takeId: string, status: string): void {
+    this.stmt.setTakeStatus.run(status, takeId);
+  }
+
+  /** Store the take's anyone-with-link watch URL (the saved state's payload). */
+  setTakeWatchUrl(takeId: string, watchUrl: string): void {
+    this.stmt.setTakeWatchUrl.run(watchUrl, takeId);
+  }
+
+  /**
+   * Fill a take's duration from ffprobe — only when the finish call's
+   * own value is absent (a backstopped take). The client's number, when
+   * it exists, is the recorder's truth and keeps precedence.
+   */
+  backfillTakeDuration(takeId: string, durationMs: number): void {
+    this.stmt.backfillTakeDuration.run(durationMs, takeId);
+  }
+
+  /** The takes in a given status, oldest first (the worker's poll order). */
+  listTakesByStatus(status: string): TakeRow[] {
+    return this.stmt.listTakesByStatus.all(status) as TakeRow[];
+  }
+
+  /** Record one pipeline event (spec §6.4's per-take event log). */
+  recordEvent(takeId: string, kind: string, detail?: string): void {
+    this.stmt.insertEvent.run(takeId, kind, detail ?? null);
+  }
+
+  /** The take's pipeline events, oldest first. */
+  eventsForTake(takeId: string): EventRow[] {
+    return this.stmt.listEventsForTake.all(takeId) as EventRow[];
   }
 
   /**

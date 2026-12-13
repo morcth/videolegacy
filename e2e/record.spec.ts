@@ -160,13 +160,34 @@ test("full flow: fake camera → chunks ≤ 15 MB → one intact, ffprobe-valid 
   const fileSize = statSync(takeFile).size;
   expect(fileSize).toBeGreaterThan(0);
 
-  // server bookkeeping matches the file: row bytes == file bytes, the
-  // finish flipped the take to finalizing, the reported mime is the
-  // page's probed ladder rung
+  // server bookkeeping matches the file: row bytes == file bytes and the
+  // reported mime is the page's probed ladder rung. Status is polled
+  // separately below: the Task-9 pipeline owns finalizing → saved from
+  // here on.
   const row = takeRow(rt.dbPath, takeId);
   expect(row.bytes, "row.bytes must equal the file's size on disk").toBe(fileSize);
-  expect(row.status).toBe("finalizing");
   expect(row.mime).toMatch(/^video\//);
+
+  // The pipeline (Task 9) is live in this server: the finish hook fires
+  // the moment the take flips to finalizing, and with no Drive wired yet
+  // (Task 10) the honest terminal state is `failed` — the default drive
+  // boundary refuses rather than faking success. The poll proves the
+  // worker ran the take through probe → upload-refused → failed; the
+  // not-wired default's semantics are pinned in pipeline.test.ts.
+  await expect
+    .poll(
+      async () => {
+        const res = await fetch(`${rt.baseUrl}/api/takes/${takeId}`);
+        return (await res.json()).status;
+      },
+      { timeout: 15_000 },
+    )
+    .toBe("failed");
+
+  // I3/I6 after the pipeline ran: the local mirror is the second location
+  // of record — the take file is retained untouched, never deleted.
+  expect(existsSync(takeFile), `take file ${takeFile} must survive the pipeline (I3/I6)`).toBe(true);
+  expect(statSync(takeFile).size).toBe(fileSize);
 
   // ffprobe (the server's own verifier — §6.3 order 2): a valid container
   // carrying at least 2 s of story
@@ -269,7 +290,12 @@ test("sustained chunk failure stops politely at the queue cap (§6.7 network dow
   await expect(page.locator("#nothing-lost")).toBeHidden();
 
   // §6.7's data column: "take finalized with what's uploaded" (here:
-  // nothing was acked) — the page's background finish after the stop
+  // nothing was acked) — the page's background finish after the stop.
+  // The take reaches finalizing and the Task-9 pipeline picks it up
+  // immediately: a 0-byte take is the pinned empty-file disposition
+  // (`failed` + an `empty-take` event, nothing deleted), so polling to
+  // `failed` proves BOTH that the finish landed and that the worker
+  // processed the take honestly.
   expect(takeId).not.toBe("");
   await expect
     .poll(
@@ -279,7 +305,7 @@ test("sustained chunk failure stops politely at the queue cap (§6.7 network dow
       },
       { timeout: 10_000 },
     )
-    .toBe("finalizing");
+    .toBe("failed");
 });
 
 test("portrait: the preview dominates the recording state — centered, no dead space (pilot finding)", async ({ page }) => {

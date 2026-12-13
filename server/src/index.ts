@@ -4,6 +4,7 @@ import type { Server } from "node:http";
 import { loadConfig } from "./config.js";
 import { openDb } from "./db.js";
 import { createHttpServer } from "./http.js";
+import { createPipeline, createPipelineWorker } from "./pipeline.js";
 
 const cfg = loadConfig(process.env);
 
@@ -12,7 +13,33 @@ const cfg = loadConfig(process.env);
 mkdirSync(cfg.dataDir, { recursive: true });
 
 const db = openDb(cfg.dbPath, cfg.baseUrl);
-const { publicServer, adminServer, ingest } = createHttpServer({ db, cfg, dataDir: cfg.dataDir });
+
+// The pipeline (Task 9): until Tasks 10/11 wire the real ones, the drive
+// boundary is the honest not-wired default (takes fail, never fake saved)
+// and notify logs. The worker's 5 s poll backstops the finish hook below.
+const pipeline = createPipeline({ db, dataDir: cfg.dataDir });
+const worker = createPipelineWorker({ pipeline, db, intervalMs: 5_000 });
+
+const { publicServer, adminServer, ingest } = createHttpServer({
+  db,
+  cfg,
+  dataDir: cfg.dataDir,
+  // finish → enqueue (the plan's immediate trigger): the take flips to
+  // finalizing and processing starts now, not at the next poll. Task 4's
+  // carry-forward — a throwing or rejecting processTake must never
+  // escape into finishTake's caller (the finish route's 202) — so both
+  // the sync and async arms are contained here, logged, and left to the
+  // poll to retry.
+  onFinalize: (take) => {
+    try {
+      void pipeline.processTake(take.id).catch((err) => {
+        console.error(`pipeline: take ${take.id} failed: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    } catch (err) {
+      console.error(`pipeline: dispatch for take ${take.id} failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  },
+});
 
 // The finalize backstop (spec §6.3): 30 minutes of silence ends only
 // takes whose owners are truly gone. last_seen_at is persisted in
@@ -32,6 +59,10 @@ try {
 try {
   await bind(publicServer, cfg.port);
   await bind(adminServer, cfg.adminPort);
+  // The worker starts only after both binds succeed (Task 4's discipline):
+  // its boot tick sweeps the finalizing backlog a restart left behind, and
+  // a failed boot leaves it — interval and all — completely dormant.
+  worker.start();
   setInterval(() => {
     try {
       ingest.autoFinalizeStale(cfg.limits.backstopMinutes);
