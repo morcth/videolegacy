@@ -171,9 +171,11 @@ here is a family-owned archive. Rejected.
 know it is actually them, and so their page can show their own video
 links." (2) Follow-up: the link is a bearer credential and must not be a
 long number — cover token shape, the forwarding problem, and a
-verification ladder, and recommend where to stop. (3) Follow-up
-(2026-12-13, pre-merge): an alternative — **email login as the primary
-door** — assessed on its merits below.
+verification ladder, and recommend where to stop. (3) Final decisions,
+2026-12-13: the personal-link flows stand as designed below (rejected
+outright: an email-login primary door — the evaluation lives in the
+commit history and session ledger, not here); the mailer is Brevo's
+free SMTP plan.
 
 Corrections of the record first: the current design has no printed
 card/QR (links are texted from the admin page), and the person's page
@@ -192,46 +194,6 @@ in the entire relative experience is a 6-digit email code — once, on a
 take — and even that sits behind a flag (below). An implementation that
 makes a relative type the tail, or a code before the record button, is
 simply wrong per this spec.
-
-**Alternative evaluated on its merits: email login as the primary door
-(owner proposal, 2026-12-13).** One public page, a login box, type your
-email, receive a magic link, land in your session (your takes, the
-record button); the roster is the list of ~8–20 known emails.
-
-- *What it buys:* one identity mechanism instead of two — no token
-  table, no rotation, no device registry; a login pattern everyone has
-  seen; admin collapses to a list of emails.
-- *What it costs — the owner's own four, plus two more:*
-  1. Typing an email on a phone keyboard (the @, autocorrect) is among
-     the hardest common mobile tasks for this audience. The hybrid's
-     primary path is a **tap** on a link Josh already texted.
-  2. A magic link opens on whichever device holds the mail — so
-     recording-on-phone / mail-on-iPad is a dead end, and the only fix
-     is a typed code… the exact thing this proposal removes.
-  3. Spam folders block the **core flow**, not just recovery. The
-     hybrid's core path has zero email dependency; deliverability only
-     ever gates the rare recovery path.
-  4. Session expiry becomes a login ceremony unless the cookie is
-     long-lived — which is the same remembered-device machinery the
-     proposal hoped to delete, now load-bearing for every visit.
-  5. New: every cookie loss (device reset, storage eviction, new phone)
-     restores the full type-email → await-link ritual, where the
-     hybrid's recovery is tapping a link in Josh's text — which is still
-     sitting in their messages.
-  6. New: a public login box is a familiar attack surface, and mail
-     scanners pre-fetching one-time links add silent rot.
-- *Verdict:* **declined as the primary door.** It is simpler for the
-  codebase and harder for exactly this audience; all six costs land on
-  the common path, where the hybrid pays them only on rare paths. The
-  idea is not discarded — it is already the design's **recovery
-  channel** ("email me my link"), which is where an email-gated flow
-  belongs: rare-path, optional, with the Josh channel behind it.
-- *Concession adopted from the proposal:* the once-per-second-device
-  wall is now a runtime flag — `identity.device_wall`, default **on**.
-  If pilot or digest evidence says the wall buys nothing for this family
-  (codes sent vs completed; codes blocking first recordings), it flips
-  off without a redesign, and the design drops to v0 (possession +
-  recovery) by configuration.
 
 **1) Token shape — what is generated, how it is stored.** The token is
 `slug-tail` (see §6.1):
@@ -286,7 +248,7 @@ Inherent to bearer URLs: a forwarded link *is* the credential.
   forwarding = full access. (What this spec said before the follow-up.)
 - **v1 — possession + once-per-device email code. Recommended stop,
   with first-device grace** (the whole wall is `identity.device_wall`,
-  default on — see Alternatives above):
+  default on):
   - The **first device** to open a fresh or rotated link registers
     silently — no code, recording one tap. This protects the
     highest-stakes moment, the twice-a-year relative opening the texted
@@ -337,7 +299,9 @@ portability, or separate-family-branch requests.
 **Evidence that would justify moving down (v1 → v0):** code prompts
 blocking first recordings — the log knows ("code sent, no take within
 24 h," repeated) — or a year of digests showing re-codes with zero
-anomalies, meaning the friction is buying nothing.
+anomalies, meaning the friction is buying nothing. The wall is a runtime
+flag (`identity.device_wall`, default on), so this move is a
+configuration change, not a redesign.
 
 **No SMS in any rung.** Owner-verified and vendor-confirmed: Twilio
 requires A2P 10DLC registration for anyone, hobbyists included, and
@@ -362,7 +326,8 @@ remains the credential either way.
 
 **Residual risks, stated honestly.** Deliverability (the code lands in a
 spam folder for exactly the demographic least able to recover from that)
-— mitigated by sender-side SPF/DKIM and the Josh channel. The
+— mitigated by Brevo's sender-domain verification plus SPF/DKIM records
+in Cloudflare DNS (§6.9) and the Josh channel. The
 first-device grace is spoofable by whoever opens the link first —
 bounded by the new-device flag and by faces. And the ladder is
 instrumented: the digest reports codes sent vs completed, so rung
@@ -765,6 +730,10 @@ Google Drive — "Family Stories/"
 - Laptop prerequisites: auto-boot after power loss (BIOS), sleep disabled
   while on AC, Docker enabled on boot, both containers
   `restart: unless-stopped`.
+- Email via **Brevo's free plan** (SMTP, 300 sends/day — this system
+  sends a few per week): the setup step is sender-domain verification
+  plus SPF/DKIM records in Cloudflare DNS — a runbook step with a
+  verification check (§8).
 - External uptime monitor (healthchecks.io-style free tier, provider is
   builder's call) → email on 2 consecutive missed pings.
 - Nightly: SQLite backup + event log → `Family Stories/_system/` via rclone.
@@ -808,7 +777,7 @@ videolegacy/
 | Cloudflare Tunnel + DNS | $0 (account and domain already owned — hostname is config) |
 | Tailscale (admin/ops) | $0 personal tier |
 | Google One storage | $0 until ~15 GB (~3 yr at 4.5–5 GB/yr, daughter's clean account) → $1.99/mo for 100 GB (~20 yr) |
-| SMTP (arrival + digest) | $0 (Gmail app-password or Brevo free tier) |
+| SMTP (arrival + digest) | $0 — Brevo free plan (SMTP, 300 sends/day) |
 | Telegram bot (delete-request pings) | $0 (bot API) |
 | Uptime monitor | $0 free tier |
 | Electricity (incremental on an always-on laptop) | ≈ $2–5/yr |
@@ -861,7 +830,7 @@ not latitude):**
   against throwaway accounts only (test Google account, Cloudflare quick
   tunnel, test Telegram bot, disposable SMTP). Every step that needs
   Josh's real assets — the Google OAuth client, the domain and named
-  tunnel, the production bot token, production SMTP, the
+  tunnel, the production bot token, production SMTP (Brevo), the
   `copyRequiresWriterPermission` verification on the real account — is a
   runbook step Josh executes, each with a verification check and evidence
   handed back (e.g. `rclone lsjson` of the archive root, a successful
@@ -884,7 +853,7 @@ not latitude):**
 - Drive naming-collision handling (same person, same minute) — timestamp
   disambiguation.
 - Wake-lock reacquire edge cases; `pagehide` vs `visibilitychange` ordering.
-- Uptime-monitor and SMTP providers.
+- Uptime-monitor provider (the SMTP provider is decided: Brevo).
 - The VPS migration script (§6.9).
 - Test approach: unit tests for the journal; synthetic chunk-stream
   integration tests; Playwright smoke with Chromium's fake media device;
