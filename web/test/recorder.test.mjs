@@ -369,6 +369,39 @@ test("a failed status fetch (network/404) is retried, not fatal", async () => {
   assert.equal(calls.length, 3);
 });
 
+test("a stale status answer from a previous take is never delivered to the new take's poll", async () => {
+  let releaseA;
+  const gateA = new Promise((resolve) => {
+    releaseA = resolve;
+  });
+  const fetches = [];
+  const poller = createStatusPoller({
+    fetchStatus: async (id) => {
+      fetches.push(id);
+      if (id === "takeA") {
+        await gateA; // A's answer straddles the restart for B
+        return { status: "saved", watchUrl: "https://drive.example/A" };
+      }
+      return { status: "saved", watchUrl: "https://drive.example/B" };
+    },
+    visibilityState: () => "visible",
+    delayMs: () => 5,
+  });
+  const savedA = [];
+  const savedB = [];
+  poller.start("takeA", (url) => savedA.push(url));
+  await settle(20); // A's fetch is mid-flight
+  poller.start("takeB", (url) => savedB.push(url)); // the reload/new-take restart
+  releaseA(); // A's stale answer arrives AFTER the restart
+  await settle(80);
+  // the stale answer must not be delivered, must not halt B's chain
+  assert.deepEqual(savedA, [], "the restarted poll owns the callback — A's answer is not delivered anywhere");
+  assert.ok(savedB.includes("https://drive.example/B"), "B's own chain must poll and answer");
+  assert.ok(!savedB.includes("https://drive.example/A"), "B's callback must never see A's watch link");
+  assert.ok(fetches.includes("takeB"), "B was actually fetched");
+});
+
+
 
 // ---------------------------------------------------------------------------
 // The chunk POST wrapper (Task 5 carry-forward: the page owns timeout/abort)

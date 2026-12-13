@@ -343,6 +343,14 @@ export function statusPollDelayMs(attempt) {
  * not re-arm (a hidden tab never polls); `resume()` re-arms when the tab
  * comes back, and refuses to double-chain while an attempt is in flight.
  *
+ * Restart safety: `start()` bumps a generation counter; a tick captures
+ * the generation when it begins and re-checks it after its await — an
+ * answer that straddles a restart (a new take's poll began while the
+ * old take's fetch was in flight) is abandoned silently: never
+ * delivered, never halting the new chain, never re-arming. The in-flight
+ * slot is generation-scoped for the same reason: a stale generation's
+ * await must not block or un-block the current one's.
+ *
  * @param {{fetchStatus: (id: string) => Promise<{status: string, watchUrl?: string} | null>,
  *   visibilityState?: () => string, delayMs?: (attempt: number) => number,
  *   maxAttempts?: number}} opts
@@ -354,9 +362,11 @@ export function createStatusPoller(opts) {
   const visibilityState = opts.visibilityState ?? (() => "visible");
   const delayMs = opts.delayMs ?? statusPollDelayMs;
   const maxAttempts = opts.maxAttempts ?? MAX_POLL_ATTEMPTS;
+  let generation = 0; // bumped by start(): in-flight ticks of older generations are stale
   let running = false;
   let timer = null;
-  let inFlight = false;
+  /** Generation whose attempt is awaiting; 0 = none. */
+  let inFlightGen = 0;
   let attempt = 0;
   let takeId = null;
   /** @type {(watchUrl: string) => void} */
@@ -370,20 +380,23 @@ export function createStatusPoller(opts) {
   }
 
   async function tick() {
-    if (!running || inFlight) return; // one chain only
+    // one chain per generation — a stale generation's await doesn't block us
+    if (!running || inFlightGen === generation) return;
+    const gen = generation; // this tick serves this generation; a start() since makes it stale
     attempt += 1;
     if (attempt > maxAttempts) {
       running = false;
       return;
     }
-    inFlight = true;
+    inFlightGen = gen;
     let answer = null;
     try {
       answer = await fetchStatus(takeId);
     } catch {
       answer = null; // network/404 — retried, never fatal
     }
-    inFlight = false;
+    if (inFlightGen === gen) inFlightGen = 0; // release only our own slot
+    if (gen !== generation) return; // stale: abandon silently — no delivery, no halt, no re-arm
     if (!running) return; // stop() won the race; the answer is discarded
     if (answer !== null && answer.status === "saved" && typeof answer.watchUrl === "string" && answer.watchUrl !== "") {
       onSaved(answer.watchUrl);
@@ -407,6 +420,7 @@ export function createStatusPoller(opts) {
 
   function start(id, saved) {
     stop();
+    generation += 1; // any in-flight attempt of the previous poll is now stale
     takeId = id;
     onSaved = saved;
     attempt = 0;
@@ -422,9 +436,9 @@ export function createStatusPoller(opts) {
     }
   }
 
-  /** Show: re-arm unless an attempt is already in flight (it re-arms itself). */
+  /** Show: re-arm unless the current generation's attempt is in flight (it re-arms itself). */
   function resume() {
-    if (running && timer === null && !inFlight) {
+    if (running && timer === null && inFlightGen !== generation) {
       schedule(delayMs(Math.max(1, attempt)));
     }
   }
