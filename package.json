@@ -9,6 +9,7 @@
   },
   "scripts": {
     "build": "tsc",
+    "start": "node dist/server/src/index.js",
     "test": "node --test dist/server/test/"
   },
   "dependencies": {

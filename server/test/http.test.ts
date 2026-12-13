@@ -1,0 +1,407 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { once } from "node:events";
+import type { Server } from "node:http";
+import Database from "better-sqlite3";
+import { loadConfig } from "../src/config.js";
+import type { Config } from "../src/config.js";
+import { openDb } from "../src/db.js";
+import type { Db, Person } from "../src/db.js";
+import { createHttpServer } from "../src/http.js";
+
+const ALPHABET = "023456789abcdefghjkmnpqrstuvwxyz";
+
+/** Pinned plain-language copy, declared here so the implementation cannot pass its own test with different words. */
+const TOO_MANY_BODY = "Too many requests right now — please wait a minute.";
+
+interface Env {
+  db: Db;
+  dir: string;
+  person: Person;
+  /** The person's live slug-tail token. */
+  token: string;
+}
+
+interface Servers {
+  publicServer: Server;
+  adminServer: Server;
+  publicUrl: string;
+  adminUrl: string;
+}
+
+type Fixture = Env & Servers;
+
+/** Every test gets its own throwaway db, its own ports, and fresh rate-limit state. */
+async function withServer(fn: (f: Fixture) => void | Promise<void>): Promise<void> {
+  const env = makeEnv();
+  try {
+    const servers = await startServers(env.db, env.dir);
+    try {
+      await fn({ ...env, ...servers });
+    } finally {
+      shutdownServer(servers.publicServer);
+      shutdownServer(servers.adminServer);
+    }
+  } finally {
+    env.db.close();
+    rmSync(env.dir, { recursive: true, force: true });
+  }
+}
+
+function makeEnv(): Env {
+  const dir = mkdtempSync(join(tmpdir(), "videolegacy-http-"));
+  const db = openDb(join(dir, "test.db"), "http://localhost:9999");
+  const person = db.createPerson("Ada Lovelace");
+  const { url } = db.issueToken(person.id);
+  return { db, dir, person, token: url.slice(url.lastIndexOf("/") + 1) };
+}
+
+/** Ephemeral ports via config overrides: the db and data dir point at this test's temp dir; listen(0) picks free ports. */
+function cfgFor(dir: string): Config {
+  return { ...loadConfig({}), dbPath: join(dir, "test.db"), dataDir: dir };
+}
+
+async function startServers(db: Db, dir: string): Promise<Servers> {
+  const { publicServer, adminServer } = createHttpServer({ db, cfg: cfgFor(dir), dataDir: dir });
+  try {
+    const publicPort = await listenOnEphemeral(publicServer);
+    const adminPort = await listenOnEphemeral(adminServer);
+    return {
+      publicServer,
+      adminServer,
+      publicUrl: `http://127.0.0.1:${publicPort}`,
+      adminUrl: `http://127.0.0.1:${adminPort}`,
+    };
+  } catch (err) {
+    shutdownServer(publicServer);
+    shutdownServer(adminServer);
+    throw err;
+  }
+}
+
+async function listenOnEphemeral(server: Server): Promise<number> {
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address !== null && typeof address === "object", "expected a TCP address");
+  return address.port;
+}
+
+function shutdownServer(server: Server): void {
+  server.close();
+  server.closeAllConnections();
+}
+
+interface Response {
+  status: number;
+  contentType: string | null;
+  cacheControl: string | null;
+  body: string;
+}
+
+/** Real HTTP against a really-started server — no mocked routers. */
+async function get(url: string): Promise<Response> {
+  const res = await fetch(url);
+  return {
+    status: res.status,
+    contentType: res.headers.get("content-type"),
+    cacheControl: res.headers.get("cache-control"),
+    body: await res.text(),
+  };
+}
+
+interface SeedTake {
+  id: string;
+  personId: number;
+  kind?: string;
+  status?: string;
+  startedAt: string;
+  watchUrl?: string | null;
+}
+
+/**
+ * Tasks 3–4 write takes through the ingest API; until they exist, rows go
+ * in via raw SQL against the same file (the db.test.ts idiom for pinning
+ * internal state).
+ */
+function seedTake(dir: string, take: SeedTake): void {
+  const raw = new Database(join(dir, "test.db"));
+  try {
+    raw
+      .prepare(
+        `INSERT INTO takes (id, person_id, kind, status, started_at, bytes, mime, watch_url)
+         VALUES (?, ?, ?, ?, ?, 0, NULL, ?)`,
+      )
+      .run(
+        take.id,
+        take.personId,
+        take.kind ?? "video",
+        take.status ?? "open",
+        take.startedAt,
+        take.watchUrl ?? null,
+      );
+  } finally {
+    raw.close();
+  }
+}
+
+/** The same 12 alphabet chars with a guaranteed-different first char (db.test idiom). */
+function wrongTailFor(tail: string): string {
+  const first = ALPHABET[(ALPHABET.indexOf(tail[0]) + 1) % ALPHABET.length];
+  return `${first}${tail.slice(1)}`;
+}
+
+test("a valid token serves the recording page shell", async () => {
+  await withServer(async (f) => {
+    const res = await get(`${f.publicUrl}/r/${f.token}`);
+    assert.equal(res.status, 200);
+    assert.match(res.contentType ?? "", /^text\/html/);
+    assert.ok(res.body.includes("<title>Family Stories</title>"));
+    assert.ok(res.body.includes('<meta property="og:title" content="Family Stories">'));
+    assert.ok(res.body.includes('src="/recorder.js"'));
+    // pages carry no cache headers — no-store is for API routes only
+    assert.equal(res.cacheControl, null);
+  });
+});
+
+test("mistyped, unknown, and revoked tokens serve one indistinguishable plain-language page", async () => {
+  await withServer(async (f) => {
+    const tail = f.token.slice(f.person.slug.length + 1);
+    const mistyped = await get(`${f.publicUrl}/r/${f.person.slug}-${wrongTailFor(tail)}`);
+    assert.equal(mistyped.status, 200);
+    assert.match(mistyped.contentType ?? "", /^text\/html/);
+    assert.ok(mistyped.body.includes("This link looks mistyped"));
+    assert.ok(mistyped.body.includes("ask Josh to re-send"));
+
+    const unknown = await get(`${f.publicUrl}/r/no-such-slug-000000000000`);
+    assert.equal(unknown.status, 200);
+    assert.equal(unknown.body, mistyped.body, "unknown must not be distinguishable from mistyped");
+
+    f.db.revokeToken(f.person.id);
+    const dead = await get(`${f.publicUrl}/r/${f.token}`);
+    assert.equal(dead.status, 200);
+    assert.equal(dead.body, mistyped.body, "a dead token must not be distinguishable either");
+  });
+});
+
+test("the person API returns the name and the saved-take history, newest first", async () => {
+  await withServer(async (f) => {
+    const other = f.db.createPerson("Grace Hopper");
+    seedTake(f.dir, {
+      id: "older",
+      personId: f.person.id,
+      kind: "video",
+      status: "saved",
+      startedAt: "2026-12-01T10:00:00.000Z",
+      watchUrl: "https://drive.example/older",
+    });
+    seedTake(f.dir, {
+      id: "newest",
+      personId: f.person.id,
+      kind: "voice",
+      status: "saved",
+      startedAt: "2026-12-12T10:00:00.000Z",
+      watchUrl: "https://drive.example/newest",
+    });
+    // unsaved (newest of all) — excluded: history shows confirmed takes only
+    seedTake(f.dir, {
+      id: "still-open",
+      personId: f.person.id,
+      status: "open",
+      startedAt: "2026-12-13T10:00:00.000Z",
+      watchUrl: null,
+    });
+    // saved but no watch link yet — excluded: the Drive copy is not confirmed
+    seedTake(f.dir, {
+      id: "saved-no-link",
+      personId: f.person.id,
+      status: "saved",
+      startedAt: "2026-12-11T10:00:00.000Z",
+      watchUrl: null,
+    });
+    // another person's take — never leaks
+    seedTake(f.dir, {
+      id: "someone-elses",
+      personId: other.id,
+      status: "saved",
+      startedAt: "2026-12-13T10:00:00.000Z",
+      watchUrl: "https://drive.example/other",
+    });
+
+    const res = await get(`${f.publicUrl}/api/person?token=${f.token}`);
+    assert.equal(res.status, 200);
+    assert.match(res.contentType ?? "", /^application\/json/);
+    assert.equal(res.cacheControl, "no-store");
+    const data = JSON.parse(res.body) as { name: string; history: unknown[] };
+    assert.equal(data.name, "Ada Lovelace");
+    assert.deepEqual(data.history, [
+      {
+        id: "newest",
+        date: "2026-12-12T10:00:00.000Z",
+        label: "Voice",
+        minutes: 0,
+        watchUrl: "https://drive.example/newest",
+      },
+      {
+        id: "older",
+        date: "2026-12-01T10:00:00.000Z",
+        label: "Video",
+        minutes: 0,
+        watchUrl: "https://drive.example/older",
+      },
+    ]);
+  });
+});
+
+test("the person API returns an empty history for a person with no takes", async () => {
+  await withServer(async (f) => {
+    const res = await get(`${f.publicUrl}/api/person?token=${f.token}`);
+    assert.equal(res.status, 200);
+    assert.deepEqual(JSON.parse(res.body), { name: "Ada Lovelace", history: [] });
+  });
+});
+
+test("the person API 404s plainly for bad, missing, and empty tokens", async () => {
+  await withServer(async (f) => {
+    for (const url of [
+      `${f.publicUrl}/api/person?token=no-such-token-0000000000`,
+      `${f.publicUrl}/api/person`,
+      `${f.publicUrl}/api/person?token=`,
+    ]) {
+      const res = await get(url);
+      assert.equal(res.status, 404, `expected 404 for ${url}`);
+      assert.ok(res.body.includes("ask Josh"), `plain-language body expected: ${res.body}`);
+    }
+    // only GET is routed; other methods are a 404, not a route match
+    const post = await fetch(`${f.publicUrl}/api/person?token=${f.token}`, { method: "POST" });
+    assert.equal(post.status, 404);
+    await post.text();
+  });
+});
+
+test("/api/health returns 200 {ok:true} with no token and stays up under hammering", async () => {
+  await withServer(async (f) => {
+    const first = await get(`${f.publicUrl}/api/health`);
+    assert.equal(first.status, 200);
+    assert.deepEqual(JSON.parse(first.body), { ok: true });
+    assert.equal(first.cacheControl, "no-store");
+    // the external uptime monitor pings it — the rate limit never applies
+    for (let i = 1; i < 100; i++) {
+      assert.equal((await get(`${f.publicUrl}/api/health`)).status, 200);
+    }
+  });
+});
+
+test("61 rapid requests with a valid token → exactly one 429 with the plain-language body", async () => {
+  await withServer(async (f) => {
+    let allowed = 0;
+    let limited = 0;
+    let limitedBody = "";
+    for (let i = 0; i < 61; i++) {
+      const res = await get(`${f.publicUrl}/api/person?token=${f.token}`);
+      if (res.status === 200) {
+        allowed++;
+      } else if (res.status === 429) {
+        limited++;
+        limitedBody = res.body;
+      } else {
+        assert.fail(`unexpected status ${res.status} on request ${i}`);
+      }
+    }
+    assert.equal(allowed, 60);
+    assert.equal(limited, 1);
+    assert.equal(limitedBody, TOO_MANY_BODY);
+  });
+});
+
+test("a scan of distinct unknown tokens is limited per IP at the same 60/min", async () => {
+  await withServer(async (f) => {
+    let limited = 0;
+    for (let i = 0; i < 61; i++) {
+      const res = await get(`${f.publicUrl}/api/person?token=scan-${i.toString().padStart(2, "0")}0000000000`);
+      if (res.status === 429) {
+        limited++;
+      } else {
+        assert.equal(res.status, 404, "unknown tokens must 404, nothing else");
+      }
+    }
+    // nothing to key a per-token bucket on — one shared IP bucket trips instead
+    assert.equal(limited, 1);
+  });
+});
+
+test("statics serve from web/ with Content-Type by extension; missing files 404", async () => {
+  await withServer(async (f) => {
+    const page = await get(`${f.publicUrl}/index.html`);
+    assert.equal(page.status, 200);
+    assert.match(page.contentType ?? "", /^text\/html/);
+    assert.equal(page.cacheControl, null);
+    assert.ok(page.body.includes("Family Stories"));
+
+    const missing = await get(`${f.publicUrl}/no-such-file.js`);
+    assert.equal(missing.status, 404);
+
+    // %2e%2e stays encoded — no path traversal out of web/
+    const traversal = await get(`${f.publicUrl}/%2e%2e/package.json`);
+    assert.equal(traversal.status, 404);
+  });
+});
+
+test("the admin server 404s everything until Task 12 replaces it", async () => {
+  await withServer(async (f) => {
+    for (const path of ["/", "/api/people", "/anything/at/all"]) {
+      const res = await get(`${f.adminUrl}${path}`);
+      assert.equal(res.status, 404, `expected 404 for ${path}`);
+    }
+  });
+});
+
+test("no response ever leaks internal identifiers like lookupToken", async () => {
+  await withServer(async (f) => {
+    const paths = [
+      `/r/${f.token}`,
+      "/r/no-such-slug-000000000000",
+      `/api/person?token=${f.token}`,
+      "/api/person?token=bad-token-000000000",
+      "/api/health",
+      "/no-such.js",
+    ];
+    for (const path of paths) {
+      const res = await get(`${f.publicUrl}${path}`);
+      assert.ok(!res.body.includes("lookupToken"), `${path} leaked an internal identifier`);
+    }
+  });
+});
+
+test("takes survive a db close/reopen — the takes migration is additive and idempotent", async () => {
+  const env = makeEnv();
+  try {
+    seedTake(env.dir, {
+      id: "kept",
+      personId: env.person.id,
+      status: "saved",
+      startedAt: "2026-12-05T10:00:00.000Z",
+      watchUrl: "https://drive.example/kept",
+    });
+    env.db.close();
+
+    const reopened = openDb(join(env.dir, "test.db"), "http://localhost:9999");
+    const servers = await startServers(reopened, env.dir);
+    try {
+      const res = await get(`${servers.publicUrl}/api/person?token=${env.token}`);
+      assert.equal(res.status, 200);
+      const data = JSON.parse(res.body) as { history: { id: string }[] };
+      assert.deepEqual(data.history.map((t) => t.id), ["kept"]);
+    } finally {
+      shutdownServer(servers.publicServer);
+      shutdownServer(servers.adminServer);
+      reopened.close();
+    }
+  } finally {
+    env.db.close();
+    rmSync(env.dir, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,327 @@
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from "node:http";
+import { readFileSync } from "node:fs";
+import { dirname, extname, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { Router } from "./router.js";
+import { hashToken } from "./tokens.js";
+import type { Config } from "./config.js";
+import type { Db, TakeRow } from "./db.js";
+
+/** One row of the person's history: a take whose Drive copy is confirmed. */
+export interface TakeSummary {
+  id: string;
+  /** ISO start timestamp; the page formats it for display. */
+  date: string;
+  /** Generated from the take's kind (spec §6.2: the label column). */
+  label: string;
+  /** Take length; 0 until Task 4 stores finish duration. */
+  minutes: number;
+  watchUrl: string;
+}
+
+export interface HttpDeps {
+  db: Db;
+  cfg: Config;
+  /** Root for take files and other runtime state (Task 3 on). */
+  dataDir: string;
+}
+
+export interface Servers {
+  publicServer: Server;
+  adminServer: Server;
+}
+
+/**
+ * Static assets (index.html, recorder.js, …) live in the repo's web/
+ * directory and are served at the site root: /recorder.js →
+ * web/recorder.js. Resolved relative to this module so the cwd never
+ * matters (dist/server/src/http.js → repo/web).
+ */
+const WEB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../../../web");
+
+/** Spec §6.1: 60 requests per minute per token (and per IP for unknowns). */
+const REQUESTS_PER_MINUTE = 60;
+const RATE_WINDOW_MS = 60_000;
+const TOO_MANY_BODY = "Too many requests right now — please wait a minute.";
+const NOT_FOUND_BODY = "This link isn't working — ask Josh to re-send it.";
+const MISTYPED_COPY = "This link looks mistyped — ask Josh to re-send it.";
+
+/** The page served when a /r/ token does not resolve — for any reason: no state is revealed. */
+const MISTYPED_PAGE = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Family Stories</title>
+<meta property="og:title" content="Family Stories">
+</head>
+<body>
+<p>${MISTYPED_COPY}</p>
+</body>
+</html>
+`;
+
+const KIND_LABELS: Readonly<Record<string, string>> = {
+  video: "Video",
+  voice: "Voice",
+};
+
+const CONTENT_TYPES: Readonly<Record<string, string>> = {
+  ".css": "text/css; charset=utf-8",
+  ".gif": "image/gif",
+  ".html": "text/html; charset=utf-8",
+  ".ico": "image/x-icon",
+  ".jpeg": "image/jpeg",
+  ".jpg": "image/jpeg",
+  ".js": "text/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".png": "image/png",
+  ".svg": "image/svg+xml",
+  ".txt": "text/plain; charset=utf-8",
+};
+
+/**
+ * The service's public HTTP surface: the personal link's page, the person
+ * API the page consumes, the health endpoint for the external uptime
+ * monitor, and the per-token rate limit. Each call gets its own limiter,
+ * so tests (and Task 12's admin replacement) start from clean state.
+ * The servers are created, not bound — index.ts binds both ports.
+ */
+export function createHttpServer(deps: HttpDeps): Servers {
+  const limiter = new RateLimiter(REQUESTS_PER_MINUTE, RATE_WINDOW_MS);
+  const router = new Router()
+    .add("GET", "/r/:token", (req, res, params) => {
+      serveTokenPage(deps, res, params.token);
+    })
+    .add("GET", "/api/person", (req, res) => {
+      servePersonApi(deps, req, res);
+    });
+
+  const publicServer = createServer((req, res) => {
+    void handlePublicRequest(deps, limiter, router, req, res);
+  });
+
+  // Admin surface lands in Task 12; until then it answers nothing.
+  const adminServer = createServer((_req, res) => {
+    plainNotFound(res);
+  });
+
+  return { publicServer, adminServer };
+}
+
+async function handlePublicRequest(
+  deps: HttpDeps,
+  limiter: RateLimiter,
+  router: Router,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
+  try {
+    const url = new URL(req.url ?? "/", "http://videolegacy.local");
+
+    // The uptime monitor's route: no token, and never rate-limited.
+    if (req.method === "GET" && url.pathname === "/api/health") {
+      res.writeHead(200, {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+      });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    const token = requestToken(url);
+    if (!limiter.allow(rateKey(deps.db, token, clientIp(req)))) {
+      res.writeHead(429, { "content-type": "text/plain; charset=utf-8" });
+      res.end(TOO_MANY_BODY);
+      return;
+    }
+
+    const route = router.lookup(req.method ?? "GET", url.pathname);
+    if (route === null) {
+      // GETs that match no route fall through to the statics in web/.
+      if (req.method === "GET") {
+        serveStatic(url.pathname, res);
+      } else {
+        plainNotFound(res);
+      }
+      return;
+    }
+    await route.handler(req, res, route.params);
+  } catch (err) {
+    // Plain language out, the details to the log — an operator debugging a
+    // silent 500 has nothing to go on.
+    console.error(`request failed: ${req.method} ${req.url ?? "/"}: ${err instanceof Error ? err.stack : String(err)}`);
+    if (!res.headersSent) {
+      res.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
+      res.end("Something went wrong on our end — please try again in a minute.");
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  }
+}
+
+/**
+ * The bearer token as presented: API routes carry it in ?token=, page
+ * links carry it in the path. Absent for statics and health.
+ */
+function requestToken(url: URL): string | undefined {
+  const queryToken = url.searchParams.get("token");
+  if (queryToken !== null) {
+    return queryToken;
+  }
+  if (url.pathname.startsWith("/r/")) {
+    return url.pathname.slice("/r/".length);
+  }
+  return undefined;
+}
+
+/**
+ * Rate-limit key. A token that resolves to a person gets its own bucket
+ * (sha256 of the token — never the token itself — plus the client IP), so
+ * one person's runaway tab never blocks anyone else. Requests with no
+ * token, or a token that resolves to nobody, share one per-IP bucket:
+ * nothing to key on per-token, and it blunts scans that spray random
+ * tails.
+ */
+function rateKey(db: Db, token: string | undefined, ip: string): string {
+  if (token !== undefined) {
+    const resolved = db.lookupToken(token);
+    if (resolved !== null && "person" in resolved) {
+      return `token|${hashToken(token)}|${ip}`;
+    }
+  }
+  return `ip|${ip}`;
+}
+
+/**
+ * The socket's remote address. Behind the Cloudflare tunnel this is the
+ * tunnel's address rather than the visitor's — the per-IP bucket still
+ * blunts scans; real client IPs become a concern only if Task 13's
+ * deploy ever needs them.
+ */
+function clientIp(req: IncomingMessage): string {
+  return req.socket.remoteAddress ?? "unknown";
+}
+
+/**
+ * The personal link: a live token serves the recorder page shell (the
+ * page then loads /recorder.js and fetches its own data from
+ * /api/person). Mistyped, rotated, revoked, and unknown tokens all serve
+ * the same plain-language page — dead is dead, and no state is revealed.
+ */
+function serveTokenPage(deps: HttpDeps, res: ServerResponse, token: string): void {
+  const resolved = deps.db.lookupToken(token);
+  if (resolved !== null && "person" in resolved) {
+    serveStatic("/index.html", res);
+    return;
+  }
+  res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+  res.end(MISTYPED_PAGE);
+}
+
+/** `GET /api/person?token=<slug-tail>` → the name and saved-take history, or a plain 404. */
+function servePersonApi(deps: HttpDeps, req: IncomingMessage, res: ServerResponse): void {
+  const url = new URL(req.url ?? "/", "http://videolegacy.local");
+  const token = url.searchParams.get("token");
+  const resolved = token === null ? null : deps.db.lookupToken(token);
+  if (resolved === null || !("person" in resolved)) {
+    plainNotFound(res);
+    return;
+  }
+  const history = deps.db.listTakesForPerson(resolved.person.id).map(toTakeSummary);
+  res.writeHead(200, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+  });
+  res.end(JSON.stringify({ name: resolved.person.name, history }));
+}
+
+function toTakeSummary(row: TakeRow): TakeSummary {
+  return {
+    id: row.id,
+    date: row.started_at,
+    label: KIND_LABELS[row.kind] ?? row.kind,
+    // Duration lands with Task 4's finish metadata (durationMs); until the
+    // column exists there is no honest number to report — and no writer
+    // can create a saved take before Task 3 anyway.
+    minutes: 0,
+    // the query guarantees watch_url IS NOT NULL; "" is unreachable
+    watchUrl: row.watch_url ?? "",
+  };
+}
+
+/**
+ * Serve a file from web/ at the URL's path, Content-Type by extension.
+ * No cache headers: the brief pins no-store for API routes only. The
+ * resolve+startsWith check keeps requests inside web/ even if a path
+ * ever survived URL normalization.
+ */
+function serveStatic(pathname: string, res: ServerResponse): void {
+  const target = resolve(WEB_ROOT, `.${pathname}`);
+  if (!target.startsWith(WEB_ROOT + sep)) {
+    plainNotFound(res);
+    return;
+  }
+  let body: Buffer;
+  try {
+    body = readFileSync(target);
+  } catch {
+    plainNotFound(res);
+    return;
+  }
+  res.writeHead(200, { "content-type": CONTENT_TYPES[extname(target)] ?? "application/octet-stream" });
+  res.end(body);
+}
+
+function plainNotFound(res: ServerResponse): void {
+  res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+  res.end(NOT_FOUND_BODY);
+}
+
+/**
+ * Sliding-window limiter over an in-memory Map: 60 hits per key per
+ * minute. A swept interval prunes expired keys so long-tail visitors
+ * don't accumulate; the interval is unref'd so it never keeps the
+ * process alive. Rejected requests are not counted — the window slides
+ * on allowed hits only.
+ */
+class RateLimiter {
+  private readonly hits = new Map<string, number[]>();
+
+  constructor(
+    private readonly limit: number,
+    private readonly windowMs: number,
+  ) {
+    const sweeper = setInterval(() => this.sweep(), this.windowMs);
+    sweeper.unref();
+  }
+
+  /** Records a hit unless the key is over its limit; false = over. */
+  allow(key: string, now = Date.now()): boolean {
+    const fresh = (this.hits.get(key) ?? []).filter((t) => now - t < this.windowMs);
+    this.hits.set(key, fresh);
+    if (fresh.length >= this.limit) {
+      return false;
+    }
+    fresh.push(now);
+    return true;
+  }
+
+  private sweep(): void {
+    const now = Date.now();
+    for (const [key, stamps] of this.hits) {
+      const fresh = stamps.filter((t) => now - t < this.windowMs);
+      if (fresh.length === 0) {
+        this.hits.delete(key);
+      } else {
+        this.hits.set(key, fresh);
+      }
+    }
+  }
+}

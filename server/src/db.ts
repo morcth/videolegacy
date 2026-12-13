@@ -66,6 +66,24 @@ const MIGRATIONS: readonly Migration[] = [
       CREATE UNIQUE INDEX idx_tokens_one_active ON tokens(person_id) WHERE active = 1;
     `,
   },
+  {
+    id: 2,
+    name: "takes",
+    sql: `
+      CREATE TABLE takes (
+        id TEXT PRIMARY KEY,
+        person_id INTEGER NOT NULL REFERENCES people(id),
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        bytes INTEGER NOT NULL DEFAULT 0,
+        mime TEXT,
+        watch_url TEXT
+      );
+
+      CREATE INDEX idx_takes_person ON takes(person_id);
+    `,
+  },
 ];
 
 interface TokenRow {
@@ -74,6 +92,23 @@ interface TokenRow {
   hash: string;
   slug: string;
   active: number;
+}
+
+/**
+ * One take row. Statuses flow `open → finalizing → saved` as Tasks 3–4
+ * land (plus their failure variants); a take is "confirmed" — and so
+ * visible in a person's history — only once `status = 'saved'` AND a
+ * Drive watch link exists.
+ */
+export interface TakeRow {
+  id: string;
+  person_id: number;
+  kind: string;
+  status: string;
+  started_at: string;
+  bytes: number;
+  mime: string | null;
+  watch_url: string | null;
 }
 
 interface Statements {
@@ -85,6 +120,7 @@ interface Statements {
   getActiveTokenByHash: Database.Statement;
   getAnyTokenByHash: Database.Statement;
   getActiveTokenBySlug: Database.Statement;
+  listTakesForPerson: Database.Statement;
 }
 
 function toPerson(row: PersonRow): Person {
@@ -134,6 +170,12 @@ export class Db {
       getActiveTokenBySlug: this.db.prepare(
         "SELECT 1 FROM tokens WHERE slug = ? AND active = 1 LIMIT 1",
       ),
+      listTakesForPerson: this.db.prepare(`
+        SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url
+        FROM takes
+        WHERE person_id = ? AND status = 'saved' AND watch_url IS NOT NULL
+        ORDER BY started_at DESC
+      `),
     };
   }
 
@@ -241,6 +283,16 @@ export class Db {
       return { mistyped: true };
     }
     return null;
+  }
+
+  /**
+   * The person's history list: saved takes only — a take appears once its
+   * Drive copy is confirmed (`status = 'saved'` AND a watch link exists) —
+   * newest first. Unsaved/open takes are nobody's business but the
+   * server's, so they never leave the store.
+   */
+  listTakesForPerson(personId: number): TakeRow[] {
+    return this.stmt.listTakesForPerson.all(personId) as TakeRow[];
   }
 
   /** Record (or replace) a person's email for recovery and notifications. */
