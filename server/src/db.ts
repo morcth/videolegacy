@@ -122,7 +122,8 @@ const MIGRATIONS: readonly Migration[] = [
     // (a couple sharing one iPad each get their own rows; the same
     // cookie hash may appear under several people). `recovery_codes`
     // keeps one outstanding code per person with its attempts and
-    // per-email lockout.
+    // lockout deadline (the address an email goes to is the person row's
+    // stored email — nothing reads a copy of it here).
     sql: `
       CREATE TABLE devices (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -138,7 +139,6 @@ const MIGRATIONS: readonly Migration[] = [
       CREATE TABLE recovery_codes (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         person_id INTEGER NOT NULL UNIQUE REFERENCES people(id),
-        email TEXT NOT NULL,
         hash TEXT NOT NULL,
         expires_at TEXT NOT NULL,
         attempts INTEGER NOT NULL DEFAULT 0,
@@ -199,13 +199,12 @@ export interface DeviceRow {
 
 /**
  * The one outstanding recovery code per person (spec §6.1a): sha256 hex of
- * the 6-digit code, its expiry, the wrong-attempt count, and the per-email
- * lockout deadline (null when not locked). Replacing the row on re-issue
- * keeps `locked_until` — a lockout survives a fresh code.
+ * the 6-digit code, its expiry, the wrong-attempt count, and the lockout
+ * deadline (null when not locked). Replacing the row on re-issue keeps
+ * `locked_until` — a lockout survives a fresh code.
  */
 export interface RecoveryRow {
   person_id: number;
-  email: string;
   hash: string;
   expires_at: string;
   attempts: number;
@@ -369,15 +368,14 @@ export class Db {
         "SELECT id, name, email, slug, revoked FROM people WHERE email IS NOT NULL AND lower(email) = lower(?) ORDER BY id LIMIT 1",
       ),
       upsertRecoveryCode: this.db.prepare(`
-        INSERT INTO recovery_codes (person_id, email, hash, expires_at) VALUES (?, ?, ?, ?)
+        INSERT INTO recovery_codes (person_id, hash, expires_at) VALUES (?, ?, ?)
         ON CONFLICT(person_id) DO UPDATE SET
-          email = excluded.email,
           hash = excluded.hash,
           expires_at = excluded.expires_at,
           attempts = 0
       `),
       getRecoveryCode: this.db.prepare(
-        "SELECT person_id, email, hash, expires_at, attempts, locked_until FROM recovery_codes WHERE person_id = ?",
+        "SELECT person_id, hash, expires_at, attempts, locked_until FROM recovery_codes WHERE person_id = ?",
       ),
       bumpRecoveryAttempts: this.db.prepare(
         "UPDATE recovery_codes SET attempts = attempts + 1 WHERE person_id = ?",
@@ -702,13 +700,8 @@ export class Db {
   }
 
   /** Store (or replace) the person's one outstanding recovery code. Keeps any lockout. */
-  upsertRecoveryCode(
-    personId: number,
-    email: string,
-    hash: string,
-    expiresAtIso: string,
-  ): void {
-    this.stmt.upsertRecoveryCode.run(personId, email, hash, expiresAtIso);
+  upsertRecoveryCode(personId: number, hash: string, expiresAtIso: string): void {
+    this.stmt.upsertRecoveryCode.run(personId, hash, expiresAtIso);
   }
 
   /** The person's outstanding recovery code row, if any. */

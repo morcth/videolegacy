@@ -775,7 +775,6 @@ export function createRecorderPage(deps = {}) {
         body: JSON.stringify({ email }),
       });
     } catch {
-      recoverBusy = false;
       showRecoverError("We couldn't reach the email sender — please check your internet and try again.");
       return;
     } finally {
@@ -811,7 +810,6 @@ export function createRecorderPage(deps = {}) {
         body: JSON.stringify({ email, code }),
       });
     } catch {
-      recoverBusy = false;
       showRecoverError("We couldn't reach the story saver — please try again.");
       return;
     } finally {

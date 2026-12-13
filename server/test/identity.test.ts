@@ -484,20 +484,43 @@ test("the wall over HTTP: /api/person 403s and the page sets no cookie — but t
   });
 });
 
-test("recover/start: byte-identical responses for known and unknown email (no enumeration)", async () => {
+test("recover/start: byte-identical responses for known, unknown, locked, and revoked email (no enumeration)", async () => {
   await withServer(async (f, s) => {
     const known = await postJson(s.publicUrl, "/api/recover/start", { email: EMAIL });
     const unknown = await postJson(s.publicUrl, "/api/recover/start", { email: "nobody@example.com" });
-    assert.equal(unknown.status, known.status);
-    assert.equal(unknown.contentType, known.contentType);
-    assert.equal(unknown.cacheControl, known.cacheControl);
-    assert.equal(unknown.body, known.body, "byte-identical body");
     assert.equal(known.status, 200);
+    assert.equal(unknown.status, known.status, "unknown");
+    assert.equal(unknown.contentType, known.contentType, "unknown");
+    assert.equal(unknown.cacheControl, known.cacheControl, "unknown");
+    assert.equal(unknown.body, known.body, "unknown: byte-identical body");
     // the side channels agree with the fiction: exactly one send, for the known address
     assert.deepEqual(
       f.sent.map((m) => m.email),
       [EMAIL],
     );
+
+    // locked: five wrong attempts through the product's own checkCode
+    f.identity.issueCode(EMAIL);
+    const outstanding = f.sent[f.sent.length - 1].code;
+    for (let i = 0; i < 5; i++) {
+      assert.equal(f.identity.checkCode(EMAIL, otherCode(outstanding)), "bad");
+    }
+    assert.equal(f.identity.checkCode(EMAIL, otherCode(outstanding)), "locked", "fixture setup: the email is locked");
+    const locked = await postJson(s.publicUrl, "/api/recover/start", { email: EMAIL });
+    assert.equal(locked.status, known.status, "locked");
+    assert.equal(locked.contentType, known.contentType, "locked");
+    assert.equal(locked.cacheControl, known.cacheControl, "locked");
+    assert.equal(locked.body, known.body, "locked: byte-identical body — and silently no fresh code");
+    assert.equal(f.sent.length, 2, "a locked email is sent nothing beyond the two setup sends (route + fixture)");
+
+    // revoked: recovery is dead for the person, but the reply stays identical
+    rawUpdate(f.dir, "UPDATE people SET revoked = 1 WHERE id = ?", f.person.id);
+    const revoked = await postJson(s.publicUrl, "/api/recover/start", { email: EMAIL });
+    assert.equal(revoked.status, known.status, "revoked");
+    assert.equal(revoked.contentType, known.contentType, "revoked");
+    assert.equal(revoked.cacheControl, known.cacheControl, "revoked");
+    assert.equal(revoked.body, known.body, "revoked: byte-identical body");
+    assert.equal(f.sent.length, 2, "a revoked person is sent nothing");
   });
 });
 

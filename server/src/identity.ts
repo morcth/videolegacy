@@ -203,7 +203,7 @@ export function createIdentity(deps: IdentityDeps): Identity {
         // caller still answers like a success.
         return;
       }
-      db.upsertRecoveryCode(person.id, person.email ?? email.trim(), hash, isoAfter(CODE_TTL_MS));
+      db.upsertRecoveryCode(person.id, hash, isoAfter(CODE_TTL_MS));
       // Fire-and-forget: the response never waits on the mailer, so the
         // send's latency cannot become an enumeration signal.
       dispatchCodeEmail(sender, person.email ?? email.trim(), code);
