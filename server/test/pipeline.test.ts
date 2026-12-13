@@ -621,6 +621,35 @@ test("transcode failure (bad fixture): saved-with-original, failed-normalize eve
   });
 });
 
+test("missing take file: failed + take-file-missing event — a distinct story from an empty take", async () => {
+  await withEnv(async (env) => {
+    // a row exists, no file was ever written (or it was removed externally) —
+    // "missing" and "empty" are different operator stories
+    const id = env.seedTake({ kind: "video" });
+    const { drive } = makeFakeDrive();
+    const { arrivals, failures, notify } = makeFakeNotify();
+    const pipeline = createPipeline({ db: env.db, dataDir: env.dir, drive, notify, log: () => {} });
+
+    await pipeline.processTake(id);
+
+    const row = env.db.getTake(id);
+    assert.ok(row !== undefined);
+    assert.equal(row.status, "failed");
+    assert.equal(row.watch_url, null);
+    const events = env.db.eventsForTake(id);
+    assert.ok(
+      events.some((e: EventRow) => e.kind === "take-file-missing"),
+      `expected a take-file-missing event: ${JSON.stringify(events)}`,
+    );
+    assert.ok(
+      !events.some((e: EventRow) => e.kind === "empty-take"),
+      `a missing file must not be conflated with an empty one: ${JSON.stringify(events)}`,
+    );
+    assert.equal(arrivals.length, 0);
+    assert.equal(failures.length, 1, "the operator is told the take's bytes are gone");
+  });
+});
+
 test("empty take: failed + empty-take event, no arrival email, failure email, nothing deleted", async () => {
   await withEnv(async (env) => {
     const id = env.seedTake({ kind: "video", bytes: 0 });

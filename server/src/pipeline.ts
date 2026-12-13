@@ -421,13 +421,23 @@ export function createPipeline(deps: PipelineDeps): Pipeline {
     }
     const kind: "video" | "voice" = take.kind === "voice" ? "voice" : "video";
     const originalPath = join(takesDir, takeId);
-    const size = statSync(originalPath, { throwIfNoEntry: false })?.size ?? 0;
+    const originalStat = statSync(originalPath, { throwIfNoEntry: false });
+
+    // A missing file is a different operator story from an empty one: the
+    // row exists but the bytes are gone (external removal, or a crash before
+    // the first append ever created the file). Same handling as empty —
+    // failed, no arrival email, nothing to delete — but its own event so
+    // the digest says what actually happened.
+    if (originalStat === undefined) {
+      await failTake(take, person, "take-file-missing", originalPath);
+      return;
+    }
 
     // Empty takes (Task 4's carry-forward latitude, pinned): a 0-byte file
     // can neither probe nor normalize, there is nothing to archive and
     // nothing to watch — failed status, empty-take event, failure email (the
     // relative saw "Saved"), NO arrival email, nothing deleted.
-    if (size === 0) {
+    if (originalStat.size === 0) {
       await failTake(take, person, "empty-take", "0 bytes");
       return;
     }
@@ -509,12 +519,16 @@ export function createPipeline(deps: PipelineDeps): Pipeline {
     const sidecarPath = `${originalPath}.json`;
 
     // The best-known duration: the derived file's own ffprobe (it is
-    // well-formed post-normalize); the row's value when normalize failed.
+    // well-formed post-normalize); the row's value when normalize failed —
+    // guarded by existence so the saved-with-original path never spawns a
+    // ffprobe that is doomed to fail on a file that cannot be there.
     let durationSeconds: number | null = null;
-    try {
-      durationSeconds = await probeDurationSeconds(derivedPath);
-    } catch {
-      durationSeconds = null;
+    if (existsSync(derivedPath)) {
+      try {
+        durationSeconds = await probeDurationSeconds(derivedPath);
+      } catch {
+        durationSeconds = null;
+      }
     }
     if (durationSeconds === null && take.duration !== null) {
       durationSeconds = take.duration / 1000;
@@ -614,11 +628,15 @@ export function createPipelineWorker(deps: {
   /**
    * One poll. The snapshot is deliberate: each `finalizing` take from
    * this tick's listing is processed sequentially (one at a time), and a
-   * take that cannot progress (a throwing processTake) ends the tick —
-   * the next interval retries it, instead of this loop spinning on it
-   * forever. `tick` NEVER rejects: a throwing or rejecting processTake
-   * is contained per take (logged), and even a store-level failure is
-   * contained for the whole tick — the worker must survive everything.
+   * throwing processTake is caught PER TAKE — logged, and the tick moves
+   * on to the next take in the same poll (pinned by the worker test:
+   * both takes are attempted in one tick). The snapshot is what bounds
+   * the loop: every listed take is attempted at most once per tick, and
+   * a take that made no progress (still finalizing) is retried by the
+   * NEXT interval, never spun on within this one. `tick` NEVER rejects:
+   * per-take containment above, and even a store-level failure (the
+   * listing itself throwing) is contained for the whole tick — the
+   * worker must survive everything.
    */
   const tick = async (): Promise<void> => {
     try {
