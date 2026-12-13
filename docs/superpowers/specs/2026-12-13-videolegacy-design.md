@@ -171,7 +171,9 @@ here is a family-owned archive. Rejected.
 know it is actually them, and so their page can show their own video
 links." (2) Follow-up: the link is a bearer credential and must not be a
 long number — cover token shape, the forwarding problem, and a
-verification ladder, and recommend where to stop.
+verification ladder, and recommend where to stop. (3) Follow-up
+(2026-12-13, pre-merge): an alternative — **email login as the primary
+door** — assessed on its merits below.
 
 Corrections of the record first: the current design has no printed
 card/QR (links are texted from the admin page), and the person's page
@@ -181,6 +183,55 @@ recovery and leak containment**, not a videos page, and only weakly
 "knowing it is actually them": a video take shows a face, a voice take
 shows a voice, and an email code proves control of an inbox — often
 serviced by an adult child — not personhood.
+
+**What a relative actually types — read this before objecting to
+"codes": nothing, on the primary path.** The 12-character tail lives
+inside the URL they tap; no human ever types it. The only typed string
+in the entire relative experience is a 6-digit email code — once, on a
+*second* device only, never on the first, never per session, never per
+take — and even that sits behind a flag (below). An implementation that
+makes a relative type the tail, or a code before the record button, is
+simply wrong per this spec.
+
+**Alternative evaluated on its merits: email login as the primary door
+(owner proposal, 2026-12-13).** One public page, a login box, type your
+email, receive a magic link, land in your session (your takes, the
+record button); the roster is the list of ~8–20 known emails.
+
+- *What it buys:* one identity mechanism instead of two — no token
+  table, no rotation, no device registry; a login pattern everyone has
+  seen; admin collapses to a list of emails.
+- *What it costs — the owner's own four, plus two more:*
+  1. Typing an email on a phone keyboard (the @, autocorrect) is among
+     the hardest common mobile tasks for this audience. The hybrid's
+     primary path is a **tap** on a link Josh already texted.
+  2. A magic link opens on whichever device holds the mail — so
+     recording-on-phone / mail-on-iPad is a dead end, and the only fix
+     is a typed code… the exact thing this proposal removes.
+  3. Spam folders block the **core flow**, not just recovery. The
+     hybrid's core path has zero email dependency; deliverability only
+     ever gates the rare recovery path.
+  4. Session expiry becomes a login ceremony unless the cookie is
+     long-lived — which is the same remembered-device machinery the
+     proposal hoped to delete, now load-bearing for every visit.
+  5. New: every cookie loss (device reset, storage eviction, new phone)
+     restores the full type-email → await-link ritual, where the
+     hybrid's recovery is tapping a link in Josh's text — which is still
+     sitting in their messages.
+  6. New: a public login box is a familiar attack surface, and mail
+     scanners pre-fetching one-time links add silent rot.
+- *Verdict:* **declined as the primary door.** It is simpler for the
+  codebase and harder for exactly this audience; all six costs land on
+  the common path, where the hybrid pays them only on rare paths. The
+  idea is not discarded — it is already the design's **recovery
+  channel** ("email me my link"), which is where an email-gated flow
+  belongs: rare-path, optional, with the Josh channel behind it.
+- *Concession adopted from the proposal:* the once-per-second-device
+  wall is now a runtime flag — `identity.device_wall`, default **on**.
+  If pilot or digest evidence says the wall buys nothing for this family
+  (codes sent vs completed; codes blocking first recordings), it flips
+  off without a redesign, and the design drops to v0 (possession +
+  recovery) by configuration.
 
 **1) Token shape — what is generated, how it is stored.** The token is
 `slug-tail` (see §6.1):
@@ -234,7 +285,8 @@ Inherent to bearer URLs: a forwarded link *is* the credential.
 - **v0 — possession only.** Identity = holds the link. Frictionless;
   forwarding = full access. (What this spec said before the follow-up.)
 - **v1 — possession + once-per-device email code. Recommended stop,
-  with first-device grace:**
+  with first-device grace** (the whole wall is `identity.device_wall`,
+  default on — see Alternatives above):
   - The **first device** to open a fresh or rotated link registers
     silently — no code, recording one tap. This protects the
     highest-stakes moment, the twice-a-year relative opening the texted
