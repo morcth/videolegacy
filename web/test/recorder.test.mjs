@@ -516,6 +516,10 @@ test("the e2e queue-cap seam: a validated override, the I1 default otherwise", (
   // the e2e suite sets a positive finite number before any page script runs
   assert.equal(queueCapBytes({ __E2E_QUEUE_CAP_BYTES: 120_000 }), 120_000);
   assert.equal(queueCapBytes({ __E2E_QUEUE_CAP_BYTES: 1 }), 1);
+  // shrink-only: an override above the production cap clamps to it — the
+  // seam can never widen I1's memory bound, deliberately or not
+  assert.equal(queueCapBytes({ __E2E_QUEUE_CAP_BYTES: 500 * 1024 * 1024 }), I1_CAP);
+  assert.equal(queueCapBytes({ __E2E_QUEUE_CAP_BYTES: I1_CAP + 1 }), I1_CAP);
   // no window / no override / unusable values: the real cap, never zeroed
   assert.equal(queueCapBytes(null), I1_CAP);
   assert.equal(queueCapBytes(undefined), I1_CAP);

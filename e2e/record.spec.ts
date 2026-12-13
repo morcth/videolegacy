@@ -73,7 +73,26 @@ test("full flow: fake camera → chunks ≤ 15 MB → one intact, ffprobe-valid 
 
   await page.click("#record-video");
   await expect(page.locator("#state-recording")).toBeVisible();
-  await page.waitForTimeout(3_000); // ~3 s of real capture — the flow's own clock
+
+  // the ~3 s of recording, gated on the page's own clock instead of a
+  // wall-clock sleep: #elapsed is the recording state's huge M:SS digits,
+  // re-rendered by the page's 250 ms timer from the take's start — poll
+  // it until the page itself attests ≥ 3 s of capture (a dead recording
+  // UI fails loudly here rather than sleeping past it). The ffprobe
+  // duration ≥ 2 s assertion below stays the real backstop.
+  await expect
+    .poll(
+      async () => {
+        const text = await page.locator("#elapsed").textContent();
+        const [minutes, seconds] = (text ?? "").split(":").map(Number);
+        if (!Number.isFinite(minutes) || !Number.isFinite(seconds)) {
+          return 0;
+        }
+        return minutes * 60 + seconds;
+      },
+      { timeout: 15_000 },
+    )
+    .toBeGreaterThanOrEqual(3);
   await page.click("#stop-button");
 
   // "Saved" shows the moment the take is durable server-side — and the

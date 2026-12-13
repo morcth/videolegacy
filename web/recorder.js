@@ -344,9 +344,11 @@ export function statusPollDelayMs(attempt) {
  * positive number, so the REAL overflow path (§6.7 network-down-over-cap:
  * onOverflow → the polite stop) runs in seconds at fake-media bitrates
  * (~40–50 KB/s) instead of the ~12 minutes the production cap needs.
- * Nothing else is configurable through it, the override is validated (a
- * positive finite number) so a stray value can never zero or widen the
- * cap, and production never sets it — a hand-set value in devtools is
+ * Nothing else is configurable through it. The seam is SHRINK-ONLY: the
+ * override is validated (a positive finite number) and clamped to
+ * `QUEUE_CAP_BYTES`, so it can lower the queue's memory bound for the
+ * test but can never zero, skip, or WIDEN I1's cap — deliberately or
+ * otherwise. Production never sets it; a hand-set value in devtools is
  * self-harm only.
  *
  * @param {Window | null} win The page's window (deps-injected in unit tests).
@@ -355,7 +357,7 @@ export function statusPollDelayMs(attempt) {
 export function queueCapBytes(win) {
   const override = win === null || win === undefined ? undefined : win.__E2E_QUEUE_CAP_BYTES;
   return typeof override === "number" && Number.isFinite(override) && override > 0
-    ? override
+    ? Math.min(override, QUEUE_CAP_BYTES)
     : QUEUE_CAP_BYTES;
 }
 
