@@ -49,6 +49,10 @@ backgrounded tabs, weak mobile data, and phones from 2016.
    confirmation screen and the person's own page link to it. **Zero
    hosting** — Drive's player, Drive's bandwidth (decided 2026-12-13,
    superseding the earlier "Drive only, no playback at all" answer).
+8. Lost-link recovery via a 6-digit email code **typed on the recording
+   device** — never a magic link (§6.1a). Capture itself stays
+   possession-only: no passwords, no accounts, no SMS, no third-party auth
+   vendor.
 
 **Non-goals (v1)**
 
@@ -62,6 +66,9 @@ backgrounded tabs, weak mobile data, and phones from 2016.
   and pings Josh on Telegram — deletion is his, always.
 - Transcription, prompts to relatives (decided: digest only, no auto-nudge
   email), multi-family/tenant anything, public signup, mobile apps.
+- User accounts, passwords, SMS OTP (A2P 10DLC — §6.1a), or third-party
+  auth vendors; the revisit triggers that would reopen that decision are
+  recorded in §6.1a so it stays a decision, not a dogma.
 
 **Anti-goals (failure even if it technically works)**
 
@@ -129,7 +136,9 @@ here is a family-owned archive. Rejected.
 
 ### 6.1 People and links
 
-- Each person: `{name, token, created, revoked?}` in SQLite.
+- Each person: `{name, email?, token, created, revoked?}` in SQLite
+  (email is optional — a person without one recovers via the Josh channel,
+  §6.1a).
 - Link: `https://stories.example.com/r/<token>`, token = 128-bit random,
   base62 (~22 chars). Unguessable; stored hashed (sha256) so a DB leak does
   not leak links; revocation is instant; reissue invalidates the old token.
@@ -142,6 +151,89 @@ here is a family-owned archive. Rejected.
 - Take IDs are unguessable random values of the same grade as tokens
   (builder-check hardening, my call 2026-12-13): `GET /api/takes/:id`
   hands out the watch URL, so a guessable id leaks a recording.
+
+### 6.1a — Identity, verification, and recovery (owner request, 2026-12-13)
+
+**The request:** magic-link or OTP auth against email or SMS, "so we know
+it is actually them, and so their page can show their own video links,"
+instead of — or in addition to — a printed card/QR carrying the link.
+
+Two notes first. The current design has **no printed card/QR** — links are
+texted from the admin page — so "instead of the card" is moot and "in
+addition" would mean adding one (see point 5). And the person's page
+**already shows their own takes and watch links**: possession of the link
+is what shows them. So the honest shape of the request is **lost-link
+recovery and leak containment** — not a videos page, and only weakly
+"knowing it is actually them."
+
+**What the medium already proves.** A video take shows a face; a voice
+take shows a voice. For a family funnel the camera is stronger identity
+evidence than any OTP. An email code proves control of an inbox — often
+serviced by an adult child — not personhood. Verification here raises the
+floor from "whoever holds the link" to "whoever holds the link and the
+inbox"; it does not certify the speaker.
+
+**Recommendation (my call; trade-offs below):**
+
+1. **Capture stays possession-only.** The personal link remains the sole
+   credential for recording, for the just-recorded confirmation screen
+   (the Watch button and the delete-request button included), and for the
+   history list. Verification never appears on the capture path or one
+   screen after it; an implementation that asks for a code before the
+   record button — or before "Watch it" — violates this spec.
+2. **Add email OTP as the recovery mechanism, typed as a 6-digit code on
+   the recording device — never a magic link.** `POST /api/recover/start
+   {email}` → identical response whether or not the email is known (no
+   enumeration) → code (15-minute TTL, stored hashed, ≤5 attempts,
+   per-email lockout) → `POST /api/recover/check` returns a **fresh
+   personal link** and rotates the old token. No sessions, no cookies, no
+   user accounts: the link *is* the session; recovery is re-issuance.
+3. **No SMS in v1, probably ever.** Owner-verified and vendor-confirmed:
+   Twilio requires A2P 10DLC registration for anyone, hobbyists included,
+   and unregistered US-bound 10DLC traffic has been fully blocked since
+   September 2023 — weeks of paperwork and per-message fees to reach
+   numbers that this audience also keeps changing. Email plus the Josh
+   channel (point after next) beats that on every axis.
+4. **No Clerk (or any third-party auth) at this scale.** 4–20 known
+   people, no public signup, one flow. The honest comparison:
+   - *Clerk buys* managed deliverability, polished auth UI, sessions, MFA
+     options, SOC2 posture — none of which this design needs, and its
+     free tier (far beyond family scale) was never the real cost anyway.
+     The real costs: an external availability dependency for a private
+     family app, PII flowing to a SaaS, React-first integration into a
+     deliberately framework-free page, and one more vendor that must
+     outlive a decades-long archive ("what is Clerk?" in 2041).
+   - *The alternative is ~40 lines on infrastructure this design already
+     runs*: an SMTP provider exists for arrival mail and digests
+     regardless; the "signed token" is a hashed 6-digit code with a TTL;
+     success re-issues the personal link. Zero new accounts, zero
+     external auth surface, full longevity control.
+   - *Revisit triggers, written down so this is a decision and not a
+     dogma:* public signup ever opens; the roster grows past ~100 people;
+     password/account/portability features get requested. Any of those:
+     buy the vendor.
+5. **A printed card/QR is distribution, not identity.** A card carrying
+   the personal link (QR plus the URL in print) is actually a *good*
+   possession artifact for this audience — fridge-grade persistence,
+   survives phone replacement, needs no email — and is compatible with
+   everything above. Optional nicety; the link remains the credential
+   either way.
+
+**Trade-off: why a code typed on the device, never a link** (the owner's
+position, confirmed). A magic link opens on whichever device reads the
+email — for someone recording on a phone while reading mail on a laptop,
+the fresh credential lands on the *wrong* device, and a 22-character
+random URL cannot be retyped by an 80-year-old. A 6-digit code is
+human-portable: read it anywhere, type it where it's needed. (Magic links
+also rot subtly — mail-scanner pre-fetches can consume one-time URLs.)
+
+**Residual risks, stated honestly.** Deliverability: the code lands in a
+spam folder for exactly the demographic least able to recover from that.
+Mitigations: proper SPF/DKIM through the SMTP provider, and recovery
+channel #2 — **ask Josh**: the admin page re-sends the link by text
+(zero-tech, always works, and the only channel for relatives with no
+email at all). Recovery is also logged and surfaced in the digest, both
+as a kindness signal and an abuse signal.
 
 ### 6.2 The recording page (what the relative experiences)
 
@@ -176,6 +268,17 @@ Below the buttons, the person's own history — plain rows, no media of ours
 The middle column is the take's label — auto-generated in v1 (kind +
 duration), it is the column where a prompt would land if prompts ever
 become a thing. Takes appear once their Drive copy (and link) is confirmed.
+
+At the very bottom of the greeting, one quiet line:
+
+```
+   Lost your link? We can email you a code.
+```
+
+→ enter the email Josh has for you → a 6-digit code arrives → typed right
+here, on this device → the page is yours again (a fresh link; the old one
+retires). No magic link anywhere; §6.1a explains why. This is the only
+place verification ever appears.
 
 **State 2 — recording.** After the browser's own camera prompt: live preview
 (selfie), the person's own face large, a pulsing red border, elapsed time in
@@ -433,7 +536,9 @@ Google Drive — "Family Stories/"
   (decided 2026-12-13).
 - **Admin page** (served only on the Tailscale interface, never through the
   tunnel): add a person (returns the link to paste into a text message),
-  revoke/reissue, browse takes and their pipeline status, see staging, resend
+  revoke/reissue, **re-send a link to a person — the zero-tech recovery
+  channel #2 (§6.1a)**, record a person's email, browse takes and their
+  pipeline status, see staging, see failed recovery attempts, resend
   digest, edit config. A table and three forms; no framework.
 - **When it breaks:** email within 5 minutes (external uptime monitor pinging
   `/api/health` through the public hostname — a dead tunnel is the failure
@@ -458,6 +563,7 @@ Google Drive — "Family Stories/"
 | Camera permission denied | Plain-language re-allow instructions | Nothing recorded yet | — |
 | Battery dies mid-take | On next link open: saved-so-far banner | Everything uploaded is safe (I2/I3) | — |
 | Take exceeds 60 min | "Let's continue in a new video" at 58 min | Second take file | — |
+| Recovery code never arrives (spam folder, or no email at all) | "Ask Josh to re-send your link" (channel #2, §6.1a) | Nothing at risk; admin re-issues the link | Recovery attempts logged; failed ones visible in admin + digest |
 
 ### 6.8 Laptop politeness (the dev-machine constraint)
 
@@ -734,6 +840,8 @@ the cited sources; MDN/WebKit/Chromium/vendor docs preferred over blogs.
 | Google One pricing | one.google.com/about/plans + 2026 trackers |
 | rclone `link` (create/retrieve/remove public link, `--unlink`, `--expire`) | rclone.org/commands/rclone_link |
 | Drive download restriction: `copyRequiresWriterPermission`; consumer-account availability ambiguous | Google Drive API "Protect file content" guide; Drive Help "share and manage access" (toggle marked "available for work/school accounts"); community threads mixed on personal accounts — treated as best-effort, never load-bearing |
+| A2P 10DLC: registration required for anyone incl. hobbyists; unregistered US-bound traffic fully blocked since Sep 2023 | Owner-verified; independently confirmed against Twilio docs/changelog (error 30034, "full blocking" announcement) |
+| Clerk: email magic link / email OTP / SMS OTP; free tier far beyond family scale | Owner-verified; not load-bearing (recommendation is against adoption; revisit triggers in §6.1a) |
 | Prior art (RecordMint/Remento/StoryWorth/Kinnect) | GitHub READMEs/PRs; product FAQ/help pages; TechCrunch |
 
 *Approved by: ______ (approval of this document is the gate to
