@@ -52,7 +52,7 @@ server/
     admin.ts               #   tailnet-only admin page + API, delete-request API
     index.ts               #   wiring, timers, signal handling
   test/                    #   node:test suites (compiled to dist/)
-  Dockerfile               #   node:22-slim + ffmpeg + rclone
+  Dockerfile               #   node:26-slim + ffmpeg + rclone
 web/test/upload-queue.test.mjs
 e2e/record.spec.ts         #   Playwright, fake media device
 deploy/
