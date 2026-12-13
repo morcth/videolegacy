@@ -4,11 +4,13 @@ import {
   type Server,
   type ServerResponse,
 } from "node:http";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Router } from "./router.js";
 import { hashToken } from "./tokens.js";
+import { createIngest, type Ingest } from "./ingest.js";
 import type { Config } from "./config.js";
 import type { Db, TakeRow } from "./db.js";
 
@@ -51,6 +53,16 @@ const TOO_MANY_BODY = "Too many requests right now — please wait a minute.";
 const NOT_FOUND_BODY = "This link isn't working — ask Josh to re-send it.";
 const MISTYPED_COPY = "This link looks mistyped — ask Josh to re-send it.";
 
+// Pinned plain-language copy for the ingest routes (spec §6.3 + Global Constraints).
+/** I5/C2: a request body over limits.maxBodyBytes. */
+const BODY_TOO_LARGE = "That piece was too big to send — it will be sent in smaller pieces.";
+/** X-SHA256 mismatch, a missing digest, or a malformed offset/shape. */
+const INTEGRITY_BODY = "That didn't send quite right — please try again.";
+/** A person over 20 takes or 2 GB in the UTC day. */
+const DAILY_LIMIT_BODY = "You've recorded a lot today — please continue tomorrow.";
+/** A create-take request that could not be honored (bad kind, unparseable). */
+const CANT_START_BODY = "We couldn't start the recording — please reload the page and try again.";
+
 /** The page served when a /r/ token does not resolve — for any reason: no state is revealed. */
 const MISTYPED_PAGE = `<!doctype html>
 <html lang="en">
@@ -88,20 +100,29 @@ const CONTENT_TYPES: Readonly<Record<string, string>> = {
 
 /**
  * The service's public HTTP surface: the personal link's page, the person
- * API the page consumes, the health endpoint for the external uptime
- * monitor, and the per-token rate limit. Each call gets its own limiter,
- * so tests (and Task 12's admin replacement) start from clean state.
- * The servers are created, not bound — index.ts binds both ports.
+ * API the page consumes, the take ingest API (creation, chunk appends,
+ * status), the health endpoint for the external uptime monitor, and the
+ * per-token rate limit. Each call gets its own limiter, so tests (and
+ * Task 12's admin replacement) start from clean state. The servers are
+ * created, not bound — index.ts binds both ports.
  */
 export function createHttpServer(deps: HttpDeps): Servers {
   const limiter = new RateLimiter(REQUESTS_PER_MINUTE, RATE_WINDOW_MS);
+  const ingest = createIngest({ db: deps.db, dataDir: deps.dataDir });
   const router = new Router()
     .add("GET", "/r/:token", (req, res, params) => {
       serveTokenPage(deps, res, params.token);
     })
     .add("GET", "/api/person", (req, res) => {
       servePersonApi(deps, req, res);
-    });
+    })
+    .add("POST", "/api/takes", (req, res) => serveCreateTake(deps, ingest, req, res))
+    .add("GET", "/api/takes/:id", (req, res, params) => {
+      serveTakeStatus(ingest, res, params.id);
+    })
+    .add("PUT", "/api/takes/:id/chunk", (req, res, params) =>
+      serveAppendChunk(deps, ingest, req, res, params.id),
+    );
 
   const publicServer = createServer((req, res) => {
     void handlePublicRequest(deps, limiter, router, req, res);
@@ -258,6 +279,229 @@ function toTakeSummary(row: TakeRow): TakeSummary {
     // the query guarantees watch_url IS NOT NULL; "" is unreachable
     watchUrl: row.watch_url ?? "",
   };
+}
+
+/**
+ * `POST /api/takes` body `{token, kind}` → 201 `{takeId, nextOffset: 0}`.
+ * The token rides in the JSON body (the recorder's path) or the query
+ * string (the /api/person pattern); null/mistyped tokens get the same
+ * plain 404 as every other token-gated route. Creation — not an update —
+ * so the success code is 201, and the day's take cap answers 429.
+ */
+async function serveCreateTake(
+  deps: HttpDeps,
+  ingest: Ingest,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
+  const url = new URL(req.url ?? "/", "http://videolegacy.local");
+  const read = await readBodyCapped(req, deps.cfg.limits.maxBodyBytes, () => {
+    plainReply(res, 413, BODY_TOO_LARGE);
+  });
+  if (!read.ok) {
+    if (read.reason === "read-failed" && !res.headersSent) {
+      plainReply(res, 400, CANT_START_BODY);
+    }
+    return;
+  }
+  let payload: unknown;
+  try {
+    payload = JSON.parse(read.body.toString("utf8"));
+  } catch {
+    plainReply(res, 400, CANT_START_BODY);
+    return;
+  }
+  const tokenFromQuery = url.searchParams.get("token");
+  const tokenFromBody = isRecord(payload) && typeof payload.token === "string" ? payload.token : null;
+  const token = tokenFromQuery ?? tokenFromBody;
+  const resolved = token === null ? null : deps.db.lookupToken(token);
+  if (resolved === null || !("person" in resolved)) {
+    plainNotFound(res, true);
+    return;
+  }
+  const kind = isRecord(payload) ? payload.kind : undefined;
+  if (kind !== "video" && kind !== "voice") {
+    plainReply(res, 400, CANT_START_BODY);
+    return;
+  }
+  const created = ingest.createTake(resolved.person.id, kind);
+  if ("limited" in created) {
+    plainReply(res, 429, DAILY_LIMIT_BODY);
+    return;
+  }
+  jsonReply(res, 201, { takeId: created.take.id, nextOffset: 0 });
+}
+
+/**
+ * `PUT /api/takes/:id/chunk?offset=N` — raw bytes, `X-SHA256` header.
+ * The take id is the credential (unguessable by construction, like the
+ * token): no token is presented or checked. The server recomputes the
+ * digest and compares before anything reaches a file; oversized bodies
+ * are refused with bounded memory; the ingest result maps to 200 / 409
+ * (resync) / 410 (gone) / 429 (day budget) / 404 (unknown take).
+ */
+async function serveAppendChunk(
+  deps: HttpDeps,
+  ingest: Ingest,
+  req: IncomingMessage,
+  res: ServerResponse,
+  takeId: string,
+): Promise<void> {
+  const url = new URL(req.url ?? "/", "http://videolegacy.local");
+  const offsetRaw = url.searchParams.get("offset");
+  const offset = offsetRaw === null ? NaN : Number(offsetRaw);
+  if (offsetRaw === null || offsetRaw === "" || !Number.isInteger(offset) || offset < 0) {
+    plainReply(res, 400, INTEGRITY_BODY);
+    return;
+  }
+  const headerRaw = req.headers["x-sha256"];
+  const shaHeader = (Array.isArray(headerRaw) ? headerRaw[0] : headerRaw)?.toLowerCase();
+  if (shaHeader === undefined) {
+    plainReply(res, 400, INTEGRITY_BODY);
+    return;
+  }
+  const read = await readBodyCapped(req, deps.cfg.limits.maxBodyBytes, () => {
+    plainReply(res, 413, BODY_TOO_LARGE);
+  });
+  if (!read.ok) {
+    if (read.reason === "read-failed" && !res.headersSent) {
+      plainReply(res, 400, INTEGRITY_BODY);
+    }
+    return;
+  }
+  // The server trusts only its own digest of the bytes it received.
+  const actual = createHash("sha256").update(read.body).digest("hex");
+  if (shaHeader !== actual) {
+    plainReply(res, 400, INTEGRITY_BODY);
+    return;
+  }
+  const result = await ingest.appendChunk(takeId, offset, read.body, actual);
+  switch (result.status) {
+    case "unknown":
+      plainNotFound(res, true);
+      return;
+    case "appended":
+      jsonReply(res, 200, { nextOffset: result.nextOffset });
+      return;
+    case "resync":
+      jsonReply(res, 409, { nextOffset: result.nextOffset });
+      return;
+    case "gone":
+      jsonReply(res, 410, { status: result.takeStatus, savedBytes: result.nextOffset });
+      return;
+    case "limited":
+      plainReply(res, 429, DAILY_LIMIT_BODY);
+      return;
+  }
+}
+
+/**
+ * `GET /api/takes/:id` → `{status, watchUrl?}` — deliberately NOT
+ * token-gated: after a reload the page holds the take id but not always
+ * the token, and the id itself is the unguessable bearer (spec §6.1).
+ */
+function serveTakeStatus(ingest: Ingest, res: ServerResponse, takeId: string): void {
+  const status = ingest.getTakeStatus(takeId);
+  if (status === null) {
+    plainNotFound(res, true);
+    return;
+  }
+  jsonReply(res, 200, status);
+}
+
+/** Read a request body up to `cap` bytes, then discard the rest (I5, bounded memory). */
+type CappedBodyResult =
+  | { ok: true; body: Buffer }
+  | { ok: false; reason: "too-large" | "read-failed" };
+
+/**
+ * Reads the request body with a byte cap. The moment the cap is known to
+ * be exceeded — a declared content-length already over, or the running
+ * total passing it mid-stream — `onTooLarge` fires (the route answers
+ * 413 at once, while the sender can still see it) and the rest of the
+ * body is drained chunk-by-chunk and discarded, never buffered: memory
+ * stays bounded no matter what the client sends. Draining rather than
+ * destroying the socket keeps the 413 deliverable; a destroyed socket
+ * can race the response and cost the client the pinned copy.
+ */
+async function readBodyCapped(
+  req: IncomingMessage,
+  cap: number,
+  onTooLarge: () => void,
+): Promise<CappedBodyResult> {
+  const declared = contentLength(req);
+  if (declared !== null && declared > cap) {
+    onTooLarge();
+    await discard(req);
+    return { ok: false, reason: "too-large" };
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  let over = false;
+  try {
+    for await (const raw of req) {
+      const chunk = raw as Buffer;
+      if (over) {
+        continue; // draining past the cap
+      }
+      total += chunk.length;
+      if (total > cap) {
+        over = true;
+        chunks.length = 0; // release everything collected so far
+        onTooLarge();
+        continue;
+      }
+      chunks.push(chunk);
+    }
+  } catch {
+    return over ? { ok: false, reason: "too-large" } : { ok: false, reason: "read-failed" };
+  }
+  if (over) {
+    return { ok: false, reason: "too-large" };
+  }
+  return { ok: true, body: Buffer.concat(chunks) };
+}
+
+function contentLength(req: IncomingMessage): number | null {
+  const raw = req.headers["content-length"];
+  const value = Array.isArray(raw) ? raw[0] : raw;
+  if (value === undefined) {
+    return null;
+  }
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 0 ? n : null;
+}
+
+/** Consume the rest of a request, discarding every chunk (bounded memory). */
+function discard(req: IncomingMessage): Promise<void> {
+  return new Promise((resolve) => {
+    req.on("data", () => {});
+    req.on("end", () => resolve());
+    req.on("error", () => resolve());
+    req.on("close", () => resolve());
+  });
+}
+
+/** API JSON replies: application/json, no-store (the /api/ contract). */
+function jsonReply(res: ServerResponse, status: number, payload: unknown): void {
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+  });
+  res.end(JSON.stringify(payload));
+}
+
+/** API plain-language replies: text/plain, no-store. */
+function plainReply(res: ServerResponse, status: number, body: string): void {
+  res.writeHead(status, {
+    "content-type": "text/plain; charset=utf-8",
+    "cache-control": "no-store",
+  });
+  res.end(body);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /**

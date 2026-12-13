@@ -84,6 +84,22 @@ const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX idx_takes_person ON takes(person_id);
     `,
   },
+  {
+    id: 3,
+    name: "chunk_journal",
+    sql: `
+      CREATE TABLE chunk_journal (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        take_id TEXT NOT NULL REFERENCES takes(id),
+        "offset" INTEGER NOT NULL,
+        length INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        accepted_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      );
+
+      CREATE INDEX idx_chunk_journal_take ON chunk_journal(take_id, id);
+    `,
+  },
 ];
 
 interface TokenRow {
@@ -121,6 +137,14 @@ interface Statements {
   getAnyTokenByHash: Database.Statement;
   getActiveTokenBySlug: Database.Statement;
   listTakesForPerson: Database.Statement;
+  insertTake: Database.Statement;
+  getTake: Database.Statement;
+  insertJournal: Database.Statement;
+  pruneJournal: Database.Statement;
+  hasJournaledChunk: Database.Statement;
+  setTakeBytes: Database.Statement;
+  countTakesToday: Database.Statement;
+  sumTakeBytesToday: Database.Statement;
 }
 
 function toPerson(row: PersonRow): Person {
@@ -176,6 +200,31 @@ export class Db {
         WHERE person_id = ? AND status = 'saved' AND watch_url IS NOT NULL
         ORDER BY started_at DESC
       `),
+      insertTake: this.db.prepare(
+        `INSERT INTO takes (id, person_id, kind, status, started_at, bytes, mime, watch_url)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      ),
+      getTake: this.db.prepare(
+        "SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url FROM takes WHERE id = ?",
+      ),
+      insertJournal: this.db.prepare(
+        `INSERT INTO chunk_journal (take_id, "offset", length, sha256) VALUES (?, ?, ?, ?)`,
+      ),
+      pruneJournal: this.db.prepare(
+        `DELETE FROM chunk_journal WHERE take_id = ? AND id NOT IN (
+           SELECT id FROM chunk_journal WHERE take_id = ? ORDER BY id DESC LIMIT ?
+         )`,
+      ),
+      hasJournaledChunk: this.db.prepare(
+        `SELECT 1 FROM chunk_journal WHERE take_id = ? AND "offset" = ? AND length = ? AND sha256 = ? LIMIT 1`,
+      ),
+      setTakeBytes: this.db.prepare("UPDATE takes SET bytes = ? WHERE id = ?"),
+      countTakesToday: this.db.prepare(
+        "SELECT COUNT(*) AS n FROM takes WHERE person_id = ? AND substr(started_at, 1, 10) = ?",
+      ),
+      sumTakeBytesToday: this.db.prepare(
+        "SELECT COALESCE(SUM(bytes), 0) AS total FROM takes WHERE person_id = ? AND substr(started_at, 1, 10) = ?",
+      ),
     };
   }
 
@@ -293,6 +342,73 @@ export class Db {
    */
   listTakesForPerson(personId: number): TakeRow[] {
     return this.stmt.listTakesForPerson.all(personId) as TakeRow[];
+  }
+
+  /** One take row by id, or undefined — the ingest protocol's row lookup. */
+  getTake(id: string): TakeRow | undefined {
+    return this.stmt.getTake.get(id) as TakeRow | undefined;
+  }
+
+  /** Insert a take row and read it back as stored (Task 3's createTake). */
+  insertTake(take: {
+    id: string;
+    personId: number;
+    kind: string;
+    status: string;
+    startedAt: string;
+    bytes?: number;
+    mime?: string | null;
+    watchUrl?: string | null;
+  }): TakeRow {
+    this.stmt.insertTake.run(
+      take.id,
+      take.personId,
+      take.kind,
+      take.status,
+      take.startedAt,
+      take.bytes ?? 0,
+      take.mime ?? null,
+      take.watchUrl ?? null,
+    );
+    const stored = this.getTake(take.id);
+    if (stored === undefined) {
+      throw new Error(`insertTake: take ${take.id} vanished after insert`);
+    }
+    return stored;
+  }
+
+  /**
+   * Commit one accepted chunk: journal row, prune to the last `keep`
+   * rows for the take, and the take's new byte count — all in one
+   * transaction, called only after the bytes are fsynced to the take
+   * file. The journal can trail the file by at most the in-flight chunk
+   * (a crash between fsync and commit), but can never claim bytes the
+   * file does not hold.
+   */
+  recordChunk(takeId: string, offset: number, length: number, sha256: string, keep = 8): void {
+    this.db.transaction(() => {
+      this.stmt.insertJournal.run(takeId, offset, length, sha256);
+      this.stmt.pruneJournal.run(takeId, takeId, keep);
+      this.stmt.setTakeBytes.run(offset + length, takeId);
+    })();
+  }
+
+  /**
+   * The idempotency probe: has exactly this (offset, length, sha256)
+   * been accepted for this take within the retained journal window?
+   */
+  hasJournaledChunk(takeId: string, offset: number, length: number, sha256: string): boolean {
+    return this.stmt.hasJournaledChunk.get(takeId, offset, length, sha256) !== undefined;
+  }
+
+  /** Takes the person started in the given UTC day (`YYYY-MM-DD`). */
+  takesTodayCount(personId: number, day: string): number {
+    return (this.stmt.countTakesToday.get(personId, day) as { n: number }).n;
+  }
+
+  /** Total bytes of the person's takes in the given UTC day (`YYYY-MM-DD`). */
+  sumTakeBytesToday(personId: number, day: string): number {
+    return (this.stmt.sumTakeBytesToday.get(personId, day) as { total: number }).total;
   }
 
   /** Record (or replace) a person's email for recovery and notifications. */
