@@ -602,6 +602,14 @@ export function createRecorderPage(deps = {}) {
   let audioCtx = null;
   /** This take's mic tap into the AudioContext; disconnected at stop. */
   let waveformSource = null;
+  /**
+   * The devicePixelRatio the waveform bitmap was last sized with — kept
+   * in sync with the bitmap (both update together at sizing, both retain
+   * their previous value when sizing is skipped) so the draw loop can
+   * scale device-space constants (the stroke width) back to CSS pixels.
+   * 1 until the first sizing runs, matching the HTML-default bitmap.
+   */
+  let waveformDpr = 1;
   /** How many AudioContexts this page has ever created — the reuse invariant's counter. */
   let audioContextCreations = 0;
   let rafId = 0;
@@ -1155,6 +1163,7 @@ export function createRecorderPage(deps = {}) {
         const dpr = (win !== null && typeof win.devicePixelRatio === "number" ? win.devicePixelRatio : 1) || 1;
         canvas.width = Math.max(1, Math.round(rect.width * dpr));
         canvas.height = Math.max(1, Math.round(rect.height * dpr));
+        waveformDpr = dpr;
       }
       const ctx2d = canvas.getContext("2d");
       const draw = () => {
@@ -1167,7 +1176,10 @@ export function createRecorderPage(deps = {}) {
         ctx2d.fillStyle = "#ffffff";
         ctx2d.fillRect(0, 0, w, h);
         ctx2d.strokeStyle = "#a8001a";
-        ctx2d.lineWidth = 3;
+        // device-space stroke: × the dpr the bitmap was sized with, so it
+        // stays ~3 CSS px on every device (a fixed 3 would thin ~10× on a
+        // dpr ~3 phone — the pilot-fix regression this line closes)
+        ctx2d.lineWidth = 3 * waveformDpr;
         ctx2d.beginPath();
         for (let i = 0; i < bins.length; i += 1) {
           const x = (i / (bins.length - 1)) * w;
