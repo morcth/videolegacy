@@ -1,0 +1,71 @@
+/**
+ * Env-loaded runtime configuration. Every default comes from the spec
+ * (docs/superpowers/specs/2026-12-13-videolegacy-design.md) — later tasks
+ * consume `dbPath`/`dataDir`/`baseUrl` in addition to the tunables.
+ */
+
+export interface Config {
+  port: number;
+  adminPort: number;
+  /** Public origin used to build /r/ links (env BASE_URL). */
+  baseUrl: string;
+  /** SQLite file path (env DB_PATH). */
+  dbPath: string;
+  /** Root for take files, mirror, and other on-disk state (env DATA_DIR). */
+  dataDir: string;
+  identity: {
+    /** The once-per-device email-code wall, default on (env DEVICE_WALL). */
+    deviceWall: boolean;
+  };
+  limits: {
+    /** Max accepted request body for a chunk upload (spec I5). */
+    maxBodyBytes: number;
+    /** Client-side queue cap before the polite stop (spec I1). */
+    queueCapBytes: number;
+    /** Hard cap on a single take's length, minutes. */
+    takeCapMinutes: number;
+    /** Finalize a take silent for this long, minutes (spec §6.3). */
+    backstopMinutes: number;
+  };
+}
+
+function intOr(env: NodeJS.ProcessEnv, key: string, fallback: number): number {
+  const raw = env[key];
+  if (raw === undefined || raw === "") {
+    return fallback;
+  }
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function boolOr(env: NodeJS.ProcessEnv, key: string, fallback: boolean): boolean {
+  const raw = env[key];
+  if (raw === undefined || raw === "") {
+    return fallback;
+  }
+  return !(raw === "false" || raw === "0");
+}
+
+function strOr(env: NodeJS.ProcessEnv, key: string, fallback: string): string {
+  const raw = env[key];
+  return raw === undefined || raw === "" ? fallback : raw;
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv): Config {
+  return {
+    port: intOr(env, "PORT", 8080),
+    adminPort: intOr(env, "ADMIN_PORT", 8081),
+    baseUrl: strOr(env, "BASE_URL", "http://localhost:8080"),
+    dbPath: strOr(env, "DB_PATH", "data/videolegacy.db"),
+    dataDir: strOr(env, "DATA_DIR", "data"),
+    identity: {
+      deviceWall: boolOr(env, "DEVICE_WALL", true),
+    },
+    limits: {
+      maxBodyBytes: intOr(env, "MAX_BODY_BYTES", 15_728_640),
+      queueCapBytes: intOr(env, "QUEUE_CAP_BYTES", 30_000_000),
+      takeCapMinutes: intOr(env, "TAKE_CAP_MINUTES", 60),
+      backstopMinutes: intOr(env, "BACKSTOP_MINUTES", 30),
+    },
+  };
+}

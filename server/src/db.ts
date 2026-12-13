@@ -1,0 +1,255 @@
+import Database from "better-sqlite3";
+import { generateTail, hashToken, slugify } from "./tokens.js";
+
+export interface Person {
+  id: number;
+  name: string;
+  email?: string;
+  slug: string;
+  revoked: boolean;
+}
+
+interface PersonRow {
+  id: number;
+  name: string;
+  email: string | null;
+  slug: string;
+  revoked: number;
+}
+
+/**
+ * `openDb(path, baseUrl?)` opens (creating if needed) the SQLite store and
+ * brings its schema up to date. `baseUrl` is the public origin used to
+ * build the /r/ link returned by `issueToken` (env BASE_URL at the call
+ * site; the server passes `config.baseUrl`).
+ */
+export function openDb(path: string, baseUrl = "http://localhost:8080"): Db {
+  return new Db(path, baseUrl);
+}
+
+interface Migration {
+  id: number;
+  name: string;
+  sql: string;
+}
+
+/**
+ * Additive migrations: append new entries with increasing ids — never edit
+ * or reorder an entry that has shipped.
+ */
+const MIGRATIONS: readonly Migration[] = [
+  {
+    id: 1,
+    name: "people_and_tokens",
+    sql: `
+      CREATE TABLE people (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        email TEXT,
+        slug TEXT NOT NULL,
+        revoked INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE tokens (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        person_id INTEGER NOT NULL REFERENCES people(id),
+        hash TEXT NOT NULL UNIQUE,
+        slug TEXT NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1,
+        issued_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      );
+
+      CREATE INDEX idx_people_slug ON people(slug);
+      CREATE INDEX idx_tokens_slug ON tokens(slug);
+      CREATE INDEX idx_tokens_person ON tokens(person_id);
+      -- one active token per person, enforced by the database itself
+      CREATE UNIQUE INDEX idx_tokens_one_active ON tokens(person_id) WHERE active = 1;
+    `,
+  },
+];
+
+interface TokenRow {
+  id: number;
+  person_id: number;
+  hash: string;
+  slug: string;
+  active: number;
+}
+
+interface Statements {
+  createPerson: Database.Statement;
+  getPerson: Database.Statement;
+  setPersonEmail: Database.Statement;
+  insertToken: Database.Statement;
+  deactivatePersonTokens: Database.Statement;
+  getActiveTokenByHash: Database.Statement;
+  getAnyTokenByHash: Database.Statement;
+  getActiveTokenBySlug: Database.Statement;
+}
+
+function toPerson(row: PersonRow): Person {
+  const person: Person = {
+    id: row.id,
+    name: row.name,
+    slug: row.slug,
+    revoked: row.revoked !== 0,
+  };
+  if (row.email !== null) {
+    person.email = row.email;
+  }
+  return person;
+}
+
+export class Db {
+  private readonly db: Database.Database;
+  private readonly baseUrl: string;
+  private readonly stmt: Statements;
+  private closed = false;
+
+  constructor(path: string, baseUrl: string) {
+    this.db = new Database(path);
+    this.baseUrl = baseUrl;
+    this.db.pragma("foreign_keys = ON");
+    this.migrate();
+    this.stmt = {
+      createPerson: this.db.prepare(
+        "INSERT INTO people (name, email, slug) VALUES (?, ?, ?)",
+      ),
+      getPerson: this.db.prepare(
+        "SELECT id, name, email, slug, revoked FROM people WHERE id = ?",
+      ),
+      setPersonEmail: this.db.prepare("UPDATE people SET email = ? WHERE id = ?"),
+      insertToken: this.db.prepare(
+        "INSERT INTO tokens (person_id, hash, slug) VALUES (?, ?, ?)",
+      ),
+      deactivatePersonTokens: this.db.prepare(
+        "UPDATE tokens SET active = 0 WHERE person_id = ? AND active = 1",
+      ),
+      getActiveTokenByHash: this.db.prepare(
+        "SELECT id, person_id, hash, slug, active FROM tokens WHERE hash = ? AND active = 1",
+      ),
+      getAnyTokenByHash: this.db.prepare(
+        "SELECT id, person_id, hash, slug, active FROM tokens WHERE hash = ?",
+      ),
+      getActiveTokenBySlug: this.db.prepare(
+        "SELECT 1 FROM tokens WHERE slug = ? AND active = 1 LIMIT 1",
+      ),
+    };
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS migrations (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      )
+    `);
+    const applied = new Set(
+      (this.db.prepare("SELECT id FROM migrations").all() as { id: number }[]).map(
+        (r) => r.id,
+      ),
+    );
+    for (const m of MIGRATIONS) {
+      if (applied.has(m.id)) {
+        continue;
+      }
+      this.db.transaction(() => {
+        this.db.exec(m.sql);
+        this.db.prepare("INSERT INTO migrations (id, name) VALUES (?, ?)").run(
+          m.id,
+          m.name,
+        );
+      })();
+    }
+  }
+
+  /** Register a person; the slug is derived from the name (collisions allowed). */
+  createPerson(name: string, email?: string): Person {
+    const slug = slugify(name);
+    const mail = email ?? null;
+    const info = this.stmt.createPerson.run(name, mail, slug);
+    return toPerson({
+      id: Number(info.lastInsertRowid),
+      name,
+      email: mail,
+      slug,
+      revoked: 0,
+    });
+  }
+
+  /**
+   * Mint the person's one active link. Rotation: the slug is kept, a fresh
+   * tail is drawn, the previous token row is deactivated, and the new full
+   * token is stored only as its sha256.
+   */
+  issueToken(personId: number): { slug: string; url: string } {
+    const row = this.stmt.getPerson.get(personId) as PersonRow | undefined;
+    if (row === undefined) {
+      throw new Error(`issueToken: no person ${personId}`);
+    }
+    const token = `${row.slug}-${generateTail()}`;
+    this.db.transaction(() => {
+      this.stmt.deactivatePersonTokens.run(personId);
+      this.stmt.insertToken.run(personId, hashToken(token), row.slug);
+    })();
+    return { slug: row.slug, url: `${this.baseUrl}/r/${token}` };
+  }
+
+  /** Deactivate the person's active token (the link stops working immediately). */
+  revokeToken(personId: number): void {
+    const row = this.stmt.getPerson.get(personId);
+    if (row === undefined) {
+      throw new Error(`revokeToken: no person ${personId}`);
+    }
+    this.stmt.deactivatePersonTokens.run(personId);
+  }
+
+  /**
+   * Resolve a presented `slug-tail` token:
+   *  - exact hash match on an active token → the person;
+   *  - the slug has an active token but the full token was never issued
+   *    (or was rotated/revoked away) → `{ mistyped: true }` — the
+   *    "looks mistyped" hint that reveals nothing;
+   *  - anything else → null.
+   */
+  lookupToken(token: string): { person: Person } | { mistyped: true } | null {
+    const hash = hashToken(token);
+    const active = this.stmt.getActiveTokenByHash.get(hash) as
+      | TokenRow
+      | undefined;
+    if (active !== undefined) {
+      const row = this.stmt.getPerson.get(active.person_id) as
+        | PersonRow
+        | undefined;
+      return row === undefined ? null : { person: toPerson(row) };
+    }
+    // Previously issued but no longer active (rotated or revoked): the
+    // token is dead, not mistyped.
+    if (this.stmt.getAnyTokenByHash.get(hash) !== undefined) {
+      return null;
+    }
+    const slug = token.slice(0, token.lastIndexOf("-"));
+    if (slug !== "" && this.stmt.getActiveTokenBySlug.get(slug) !== undefined) {
+      return { mistyped: true };
+    }
+    return null;
+  }
+
+  /** Record (or replace) a person's email for recovery and notifications. */
+  recordEmail(personId: number, email: string): void {
+    const info = this.stmt.setPersonEmail.run(email, personId);
+    if (info.changes === 0) {
+      throw new Error(`recordEmail: no person ${personId}`);
+    }
+  }
+
+  /** Idempotent: safe to call from signal handlers and test teardown. */
+  close(): void {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    this.db.close();
+  }
+}

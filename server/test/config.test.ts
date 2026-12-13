@@ -1,0 +1,56 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { loadConfig } from "../src/config.js";
+
+test("loadConfig returns the spec defaults for an empty env", () => {
+  assert.deepEqual(loadConfig({}), {
+    port: 8080,
+    adminPort: 8081,
+    baseUrl: "http://localhost:8080",
+    dbPath: "data/videolegacy.db",
+    dataDir: "data",
+    identity: { deviceWall: true },
+    limits: {
+      maxBodyBytes: 15_728_640,
+      queueCapBytes: 30_000_000,
+      takeCapMinutes: 60,
+      backstopMinutes: 30,
+    },
+  });
+});
+
+test("loadConfig reads every value from env", () => {
+  assert.deepEqual(
+    loadConfig({
+      PORT: "9100",
+      ADMIN_PORT: "9101",
+      BASE_URL: "https://stories.example.com",
+      DB_PATH: "var/other.db",
+      DATA_DIR: "var",
+      DEVICE_WALL: "false",
+      MAX_BODY_BYTES: "1000",
+      QUEUE_CAP_BYTES: "2000",
+      TAKE_CAP_MINUTES: "5",
+      BACKSTOP_MINUTES: "7",
+    }),
+    {
+      port: 9100,
+      adminPort: 9101,
+      baseUrl: "https://stories.example.com",
+      dbPath: "var/other.db",
+      dataDir: "var",
+      identity: { deviceWall: false },
+      limits: {
+        maxBodyBytes: 1000,
+        queueCapBytes: 2000,
+        takeCapMinutes: 5,
+        backstopMinutes: 7,
+      },
+    },
+  );
+});
+
+test("loadConfig falls back to defaults on unparseable input", () => {
+  assert.equal(loadConfig({ PORT: "not-a-number" }).port, 8080);
+  assert.equal(loadConfig({ DEVICE_WALL: "true" }).identity.deviceWall, true);
+});
