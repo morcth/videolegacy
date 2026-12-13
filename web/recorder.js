@@ -1,0 +1,1251 @@
+/**
+ * The recording page — spec §6.2 (three states + interrupted variant),
+ * §6.3 (capture and upload, order of operations 1–7), §6.7 (failure modes).
+ *
+ * Layout of this module:
+ *
+ *  - Pure functions first: the mime probe ladder (`pickMime`), heartbeat
+ *    cadence, interruption copy rules (the "Nothing was lost" rule),
+ *    take-cap thresholds (58/60 min), elapsed/history formatting,
+ *    byte→minute estimates (durable-bytes truth for the interrupted
+ *    screens), and the chunk-POST wrapper (`createChunkPost`). None of
+ *    them touches the DOM, so Node runs this file unmodified — every one
+ *    is unit-tested in web/test/recorder.test.mjs.
+ *
+ *  - `createRecorderPage()` after that: the DOM wiring — states, capture,
+ *    wake lock, heartbeat, interruption flow, status poll. Task 7's
+ *    Playwright e2e (Chromium fake media) is its test; nothing here is
+ *    unit-tested.
+ *
+ * Upload is Task 5's `createUploadQueue`: every `dataavailable` chunk is
+ * pushed, POSTs are sequential/batched/offset-journaled, 409 resyncs,
+ * 410 ends. This page owns the three things the queue deliberately does
+ * not:
+ *
+ *  1. the post() wrapper's timeout + abort (Task 5 carry-forward — the
+ *     PostFn interface carries no signal; a never-settling fetch would
+ *     stall the queue's retry loop forever). The timeout is 120 s: the
+ *     slow-batch worst case is a 15 MB request over a ~2 Mbps uplink
+ *     (~60 s), so 120 s bounds a true stall without ever cutting a
+ *     healthy-but-slow upload; a timeout aborts the fetch, which makes
+ *     the wrapper REJECT — exactly what the queue's retry path expects.
+ *  2. the polite stop on the queue's 30 MB overflow (§6.7: "your
+ *     internet paused — we saved N minutes").
+ *  3. the heartbeat + interruption flow that finalizes the take.
+ *
+ * Rate-limit note (Task 5 carry-forward, re-checked): continuous drain
+ * is ~60 chunk-POSTs/min + 4 heartbeats/min against a 60/min bucket —
+ * the wrapper does NOTHING extra about this by design; the queue's
+ * 429-retry backoff self-throttles (batches grow during backoff, so
+ * throughput recovers below the limit), which is the sanctioned
+ * behavior. Bucket sizing behind the tunnel is Task 13's ingress
+ * decision; nothing here can improve on it without duplicating the
+ * limiter client-side.
+ *
+ * Plain JavaScript + JSDoc, ES module, no build step. The token comes
+ * from the page URL: this script is only served under `/r/:token`, and
+ * `parseToken(location.pathname)` reads it back out of the path.
+ */
+
+import { createUploadQueue, defaultSha256Hex } from "./upload-queue.js";
+
+// ---------------------------------------------------------------------------
+// Constants (spec §6.3 + Global Constraints)
+// ---------------------------------------------------------------------------
+
+/** The probe ladder, verbatim from Global Constraints — never assumed, always probed. */
+export const MIME_LADDERS = {
+  video: [
+    'video/mp4;codecs="avc1.42E01E,mp4a.40.2"',
+    "video/mp4",
+    "video/webm;codecs=vp8,opus",
+  ],
+  voice: ['audio/mp4;codecs=mp4a.40.2"', "audio/webm;codecs=opus"],
+};
+
+const VIDEO_BITRATE = 1_500_000;
+const AUDIO_BITRATE = 96_000;
+const VOICE_AUDIO_BITRATE = 64_000;
+
+/** (1.5 Mbps + 96 kbps) / 8 — video bytes per ms of capture. */
+const VIDEO_BYTES_PER_MS = (VIDEO_BITRATE + AUDIO_BITRATE) / 8 / 1000;
+/** 64 kbps / 8 — voice bytes per ms of capture. */
+const VOICE_BYTES_PER_MS = VOICE_AUDIO_BITRATE / 8 / 1000;
+
+/** I5: request bodies ≤ 15 MB. */
+const MAX_BATCH_BYTES = 15 * 1024 * 1024;
+/** I1: queue buffer memory bound (~2.5 min of video). */
+const QUEUE_CAP_BYTES = 30 * 1024 * 1024;
+
+/** See the module header: generous so slow batches live, finite so stalls die. */
+const CHUNK_POST_TIMEOUT_MS = 120_000;
+const HEARTBEAT_TIMEOUT_MS = 10_000;
+const CONTROL_TIMEOUT_MS = 30_000;
+const POLL_TIMEOUT_MS = 10_000;
+
+/** Status-poll bound: 5 quick attempts + 55 gentle ones ≈ 9.5 min (latitude, see report). */
+const MAX_POLL_ATTEMPTS = 60;
+
+/** The still-saving line shows once this much video is waiting (≈15 s). */
+const STILL_SAVING_THRESHOLD_BYTES = 3 * 1024 * 1024;
+
+/** finish's durationMs must be a positive number; a sub-second take floors here. */
+const MIN_FINISH_DURATION_MS = 1_000;
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+// ---------------------------------------------------------------------------
+// Pure functions
+// ---------------------------------------------------------------------------
+
+/**
+ * First supported mime for the kind, probing the ladder at runtime —
+ * `null` when nothing is supported, which drives the below-floor page
+ * (§6.7). The probe is injectable so tests pin the ladder without a
+ * browser; the default probes `MediaRecorder.isTypeSupported` when it
+ * exists.
+ *
+ * @param {"video" | "voice"} kind
+ * @param {(mime: string) => boolean} [isTypeSupported]
+ * @returns {string | null}
+ */
+export function pickMime(kind, isTypeSupported) {
+  const probe =
+    isTypeSupported ??
+    (typeof MediaRecorder === "function" && typeof MediaRecorder.isTypeSupported === "function"
+      ? (mime) => MediaRecorder.isTypeSupported(mime)
+      : null);
+  if (probe === null) return null;
+  const ladder = MIME_LADDERS[kind];
+  if (ladder === undefined) return null;
+  for (const mime of ladder) {
+    if (probe(mime)) return mime;
+  }
+  return null;
+}
+
+/** Heartbeat cadence — spec §6.3 order of operations 7: 15 s. @returns {number} */
+export function heartbeatIntervalMs() {
+  return 15_000;
+}
+
+/**
+ * The take-cap clock (§6.3): "ok" before 58 minutes, "warn" at 58 (the
+ * gentle two-minutes-left line), "stop" at 60 (the take cap — this stop,
+ * not the server's 30-min silence backstop).
+ *
+ * @param {number} elapsedMs
+ * @returns {"ok" | "warn" | "stop"}
+ */
+export function takeCapPhase(elapsedMs) {
+  if (elapsedMs >= 60 * 60_000) return "stop";
+  if (elapsedMs >= 58 * 60_000) return "warn";
+  return "ok";
+}
+
+/**
+ * Elapsed digits for State 2: total minutes, zero-padded seconds — so the
+ * 60-minute cap reads literally as "60:00".
+ *
+ * @param {number} ms
+ * @returns {string}
+ */
+export function formatElapsed(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
+
+/**
+ * @param {number} minutes
+ * @returns {string} "less than a minute" | "1 minute" | "N minutes"
+ */
+function savedCountText(minutes) {
+  const m = Math.max(0, Math.floor(minutes));
+  if (m <= 0) return "less than a minute";
+  if (m === 1) return "1 minute";
+  return `${m} minutes`;
+}
+
+/**
+ * State 3's minutes line — verb agrees with the count.
+ *
+ * @param {number} minutes
+ * @returns {string}
+ */
+export function savedLine(minutes) {
+  if (minutes <= 0) return "Less than a minute of story is safe.";
+  if (minutes === 1) return "1 minute of story is safe.";
+  return `${minutes} minutes of story are safe.`;
+}
+
+/**
+ * The reload banner's line (§6.7 tab-discard row).
+ *
+ * @param {number} minutes
+ * @returns {string}
+ */
+export function bannerLine(minutes) {
+  return `We saved ${savedCountText(minutes)} from earlier.`;
+}
+
+/**
+ * The interrupted variant's copy (§6.2 + §6.7's failure table). The
+ * "Nothing was lost" rule: the claim appears ONLY when the queue flushed
+ * completely (`flushed === true`) AND the interruption is an ordinary
+ * stop (track ended / pagehide) — never on the overflow path (bytes were
+ * dropped) and never on the backstop/410 path, where §6.2 says "the
+ * screen says how many minutes were saved, full stop, without the claim."
+ *
+ * @param {{reason: "interrupted" | "network" | "gone", minutes: number, flushed: boolean}} opts
+ * @returns {{title: string, detail: string, nothingLost: boolean}}
+ */
+export function interruptedCopy({ reason, minutes, flushed }) {
+  const m = Math.max(0, Math.floor(minutes));
+  let title;
+  let detail;
+  if (reason === "network") {
+    title = "Your internet paused";
+    detail = `We saved ${savedCountText(m)}.`;
+  } else if (reason === "gone") {
+    title = "Your recording stopped early";
+    detail =
+      m === 0
+        ? "Less than a minute of story was saved."
+        : m === 1
+          ? "1 minute of story was saved."
+          : `${m} minutes of story were saved.`;
+  } else {
+    title = "Your recording stopped early";
+    detail =
+      m === 0
+        ? "But less than a minute of story was saved."
+        : m === 1
+          ? "But 1 minute of story was saved."
+          : `But ${m} minutes of story were saved.`;
+  }
+  const nothingLost = flushed === true && reason === "interrupted";
+  return { title, detail, nothingLost };
+}
+
+/**
+ * A history row's date: "Dec 13" in the person's own timezone, with the
+ * year appended only when it isn't the current one (a multi-year archive
+ * should say so). `""` for an unparseable date (a blank cell beats a
+ * wrong one).
+ *
+ * @param {string} iso
+ * @param {Date} [now] Defaults to the current date; injectable for tests.
+ * @returns {string}
+ */
+export function formatHistoryDate(iso, now = new Date()) {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "";
+  const base = `${MONTHS[date.getMonth()]} ${String(date.getDate()).padStart(2, "0")}`;
+  return date.getFullYear() === now.getFullYear() ? base : `${base}, ${date.getFullYear()}`;
+}
+
+/**
+ * §6.3 order of operations 1: getUserMedia constraints — 1280×720 ideal,
+ * 30 fps ideal, selfie camera, echo cancellation + noise suppression
+ * (voice: audio only).
+ *
+ * @param {"video" | "voice"} kind
+ * @returns {MediaStreamConstraints}
+ */
+export function captureConstraints(kind) {
+  const audio = { echoCancellation: true, noiseSuppression: true };
+  if (kind === "voice") return { audio };
+  return {
+    video: {
+      width: { ideal: 1280 },
+      height: { ideal: 720 },
+      frameRate: { ideal: 30 },
+      facingMode: "user",
+    },
+    audio,
+  };
+}
+
+/**
+ * §6.3 order of operations 3: MediaRecorder options with the spec's
+ * explicit bitrates (voice omits the video bitrate — it has no video
+ * track).
+ *
+ * @param {"video" | "voice"} kind
+ * @param {string} mime
+ * @returns {{mimeType: string, videoBitsPerSecond?: number, audioBitsPerSecond: number}}
+ */
+export function recorderOptions(kind, mime) {
+  if (kind === "voice") {
+    return { mimeType: mime, audioBitsPerSecond: VOICE_AUDIO_BITRATE };
+  }
+  return { mimeType: mime, videoBitsPerSecond: VIDEO_BITRATE, audioBitsPerSecond: AUDIO_BITRATE };
+}
+
+/**
+ * Durable-server-side bytes → whole minutes, at the capture bitrate — the
+ * honest number for the interrupted screens (the queue may hold bytes the
+ * server never saw; the server's byte count is what was actually saved).
+ *
+ * @param {number} bytes
+ * @param {"video" | "voice"} kind
+ * @returns {number}
+ */
+export function estimateMinutes(bytes, kind) {
+  return Math.max(0, Math.round(estimateDurationMs(bytes, kind) / 60_000));
+}
+
+/**
+ * Durable bytes → milliseconds of story, for finish's durationMs on the
+ * paths where wall-clock elapsed overcounts (bytes were dropped).
+ *
+ * @param {number} bytes
+ * @param {"video" | "voice"} kind
+ * @returns {number}
+ */
+export function estimateDurationMs(bytes, kind) {
+  const perMs = kind === "voice" ? VOICE_BYTES_PER_MS : VIDEO_BYTES_PER_MS;
+  return Math.max(0, Math.round(bytes / perMs));
+}
+
+/**
+ * The personal token out of the page URL: `/r/<slug-tail>`. Null for any
+ * other shape (defensive — the server only serves this script under
+ * `/r/:token`).
+ *
+ * @param {string} pathname
+ * @returns {string | null}
+ */
+export function parseToken(pathname) {
+  const match = /^\/r\/([^/]+)$/.exec(pathname);
+  return match === null ? null : match[1];
+}
+
+/**
+ * Watch-button poll cadence (latitude): 2 s for the first five attempts
+ * ("a few seconds after Saved"), then a gentle 10 s. Paused entirely
+ * while the tab is hidden; capped at MAX_POLL_ATTEMPTS.
+ *
+ * @param {number} attempt 1-based poll attempt.
+ * @returns {number}
+ */
+export function statusPollDelayMs(attempt) {
+  return attempt <= 5 ? 2_000 : 10_000;
+}
+
+/**
+ * The queue's `post` boundary (Task 5's carry-forward: this wrapper owns
+ * timeout + abort). PUTs the batch as raw bytes with the `x-sha256`
+ * header, maps the response onto the queue's PostResult — 200/409's
+ * nextOffset, 410's savedBytes (the queue ignores it; the page observes
+ * it via `onServerOffset`) — and REJECTS on network failure, abort, or
+ * an unparseable protocol response, which is exactly the queue's retry
+ * signal.
+ *
+ * The timeout (default 120 s, see module header) is the only thing that
+ * turns a never-settling fetch into a rejection; a fetch that honors the
+ * abort signal is cut off cleanly, one that ignores it is raced.
+ *
+ * @param {{fetchFn?: typeof fetch, timeoutMs?: number, onServerOffset?: (bytes: number) => void}} [opts]
+ * @returns {import("./upload-queue.js").PostFn}
+ */
+export function createChunkPost(opts = {}) {
+  const doFetch = opts.fetchFn ?? ((...args) => fetch(...args));
+  const timeoutMs = opts.timeoutMs ?? CHUNK_POST_TIMEOUT_MS;
+  const onServerOffset = opts.onServerOffset ?? (() => {});
+  return async function chunkPost(url, body, headers) {
+    const controller = new AbortController();
+    let timer = null;
+    // The timeout promise: fires the abort (real fetches release their
+    // connection) AND rejects the race below — so a fetch that ignores
+    // the signal is still cut off. Rejecting is the queue's retry signal.
+    const timeout = new Promise((_resolve, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new Error("upload timed out"));
+      }, timeoutMs);
+    });
+    try {
+      const res = await Promise.race([
+        doFetch(url, {
+          method: "PUT",
+          body,
+          headers: { "x-sha256": headers["x-sha256"] },
+          signal: controller.signal,
+          cache: "no-store",
+        }),
+        timeout,
+      ]);
+      const text = await Promise.race([res.text(), timeout]);
+      if (res.status === 200 || res.status === 409 || res.status === 410) {
+        let parsed = null;
+        try {
+          parsed = text === "" ? null : JSON.parse(text);
+        } catch {
+          throw new Error("chunk response was not JSON");
+        }
+        if (parsed === null || typeof parsed !== "object") {
+          throw new Error("chunk response was not JSON");
+        }
+        const raw = res.status === 410 ? parsed.savedBytes : parsed.nextOffset;
+        const nextOffset = typeof raw === "number" && Number.isFinite(raw) ? raw : 0;
+        onServerOffset(nextOffset);
+        return { status: res.status, nextOffset };
+      }
+      // 429 / 413 / 5xx / odd — the queue classifies; no offset to report.
+      return { status: res.status, nextOffset: 0 };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// The page — DOM wiring (Task 7's e2e is its test)
+// ---------------------------------------------------------------------------
+
+const SECTION_IDS = [
+  "state-greeting",
+  "state-recording",
+  "state-saved",
+  "state-interrupted",
+  "state-below-floor",
+  "state-error",
+];
+
+/**
+ * Builds the page controller. All browser globals are resolved at call
+ * time (never at module load, so Node can import the pure parts above).
+ *
+ * @param {{document?: Document, window?: Window, fetch?: typeof fetch,
+ *   mediaDevices?: MediaDevices, MediaRecorder?: typeof MediaRecorder,
+ *   AudioContext?: typeof AudioContext}} [deps]
+ */
+export function createRecorderPage(deps = {}) {
+  const doc = deps.document ?? (typeof document !== "undefined" ? document : null);
+  const win = deps.window ?? (typeof window !== "undefined" ? window : null);
+  const fetchFn = deps.fetch ?? (typeof fetch === "function" ? fetch : null);
+  const mediaDevices =
+    deps.mediaDevices ?? (win !== null && win.navigator ? win.navigator.mediaDevices : null);
+  const MediaRecorderCtor =
+    deps.MediaRecorder ?? (typeof MediaRecorder !== "undefined" ? MediaRecorder : null);
+  const AudioContextCtor = deps.AudioContext ?? (win !== null ? win.AudioContext : undefined);
+
+  /** Cached element lookup by DOM id — the only DOM access in this module. */
+  const cache = new Map();
+  function el(id) {
+    if (!cache.has(id)) cache.set(id, doc.getElementById(id));
+    return cache.get(id);
+  }
+
+  let token = null;
+  let person = null;
+  let bannerTake = null;
+
+  // Per-take state (reset by beginTake).
+  let kind = null;
+  let mime = null;
+  let stream = null;
+  let recorder = null;
+  let queue = null;
+  let takeId = null;
+  let startedAt = 0;
+  let totalPushed = 0;
+  let ackedBytes = 0;
+  let overflowed = false;
+  let concluded = false;
+  let warnedAtCap = false;
+
+  let heartbeatTimer = null;
+  let elapsedTimer = null;
+  let wakeSentinel = null;
+  let audioCtx = null;
+  let rafId = 0;
+
+  // Status-poll state.
+  let pollRunning = false;
+  let pollTimer = null;
+  let pollAttempt = 0;
+  let pollTakeId = null;
+  /** @type {HTMLElement | null} */
+  let pollAnchor = null;
+
+  /** The runtime mime probe — bound to the page's MediaRecorder. */
+  function probe(mimeToCheck) {
+    if (MediaRecorderCtor === null || typeof MediaRecorderCtor.isTypeSupported !== "function") {
+      return false;
+    }
+    return MediaRecorderCtor.isTypeSupported(mimeToCheck);
+  }
+
+  // -- small DOM helpers ---------------------------------------------------
+
+  function showState(name) {
+    const wanted = `state-${name}`;
+    for (const id of SECTION_IDS) {
+      el(id).hidden = id !== wanted;
+    }
+  }
+
+  function showError(copy, opts = {}) {
+    el("error-copy").textContent = copy;
+    // Try again (reload) is always offered: every error screen is reached
+    // with no take in flight, so a reload is always a safe way back.
+    el("error-retry").hidden = opts.retry === false;
+    showState("error");
+  }
+
+  function stopTracks(localStream) {
+    for (const track of localStream.getTracks()) track.stop();
+  }
+
+  /**
+   * fetch + bounded timeout, JSON-when-present. Never throws on HTTP
+   * statuses; rejects only when the request itself fails (the callers
+   * own the plain-language copy).
+   *
+   * @param {string} url
+   * @param {{method?: string, body?: string, timeoutMs?: number, keepalive?: boolean}} [opts]
+   */
+  async function fetchJson(url, opts = {}) {
+    const { method = "GET", body, timeoutMs = CONTROL_TIMEOUT_MS, keepalive = false } = opts;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const init = { method, signal: controller.signal, cache: "no-store", keepalive };
+      if (body !== undefined) {
+        init.body = body;
+        init.headers = { "content-type": "application/json" };
+      }
+      const res = await fetchFn(url, init);
+      const text = await res.text();
+      let json = null;
+      if (text !== "") {
+        try {
+          json = JSON.parse(text);
+        } catch {
+          json = null;
+        }
+      }
+      return { status: res.status, text, json };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // -- greeting / person data ----------------------------------------------
+
+  /**
+   * §6.2 State 1 + the reload banner (§6.7 tab-discard row). An open take
+   * is offered as "keep it" (finish it now — its file is durable
+   * server-side) or "not now". "Not now" does NOT delete anything (v1
+   * never deletes): the take simply stops being heartbeated, so the
+   * server's 30-minute silence backstop finalizes it — §6.7's data
+   * column. A 0-byte open take hides the banner entirely (there is no
+   * story to keep, and finish rejects durationMs ≤ 0).
+   */
+  async function loadPerson() {
+    let res;
+    try {
+      res = await fetchJson(`/api/person?token=${encodeURIComponent(token)}`);
+    } catch {
+      showError("We couldn't reach the story saver — please check your internet and reload the page.");
+      return;
+    }
+    if (res.status === 404) {
+      showError("This link isn't working — ask Josh to re-send it.");
+      return;
+    }
+    if (res.status !== 200 || res.json === null || typeof res.json.name !== "string") {
+      showError("Something went wrong on our end — please reload the page and try again.");
+      return;
+    }
+    person = res.json;
+    renderGreeting();
+    showState("greeting");
+  }
+
+  function renderGreeting() {
+    el("greeting-title").textContent = `Hi ${person.name}. 💜`;
+
+    el("history-list").replaceChildren(
+      ...person.history.map((take) => {
+        const li = doc.createElement("li");
+        const minutes = take.minutes > 0 ? `${take.minutes} min` : "a moment";
+        li.append(`${formatHistoryDate(take.date, new Date())} · ${take.label} · ${minutes} · `);
+        const link = doc.createElement("a");
+        link.href = take.watchUrl;
+        link.textContent = "▶ Watch";
+        li.append(link);
+        return li;
+      }),
+    );
+    el("history").hidden = person.history.length === 0;
+
+    const open = person.openTake;
+    if (open !== null && typeof open.bytes === "number" && open.bytes > 0) {
+      bannerTake = open;
+      el("banner-line").textContent = bannerLine(estimateMinutes(open.bytes, open.kind));
+      el("open-take-banner").hidden = false;
+    } else {
+      bannerTake = null;
+      el("open-take-banner").hidden = true;
+    }
+  }
+
+  /**
+   * "Keep it": finish the reopened take now. durationMs is the
+   * byte-estimated duration (wall-clock elapsed is unknown after a
+   * reload; the pipeline's ffprobe owns the real number, Task 9); the
+   * mime is re-probed on this device — the same probe that produced it
+   * the first time (bottom rung as a never-null fallback).
+   */
+  async function keepOpenTake() {
+    const open = bannerTake;
+    if (open === null) return;
+    const durationMs = Math.max(MIN_FINISH_DURATION_MS, estimateDurationMs(open.bytes, open.kind));
+    const mimeForFinish = pickMime(open.kind, probe) ?? MIME_LADDERS[open.kind].at(-1);
+    let res;
+    try {
+      res = await fetchJson(`/api/takes/${open.id}/finish`, {
+        method: "POST",
+        body: JSON.stringify({ durationMs, mime: mimeForFinish }),
+      });
+    } catch {
+      showError("We couldn't reach the story saver — your story is still safe. Please reload and try again.");
+      return;
+    }
+    if (res.status === 410 && res.json !== null && typeof res.json.savedBytes === "number") {
+      // the backstop finalized it while the person was away — same good ending
+      showSaved(estimateMinutes(res.json.savedBytes, open.kind), open.id);
+      return;
+    }
+    if (res.status !== 202) {
+      showError("We couldn't finish saving that story — please reload the page and try again.");
+      return;
+    }
+    showSaved(estimateMinutes(open.bytes, open.kind), open.id);
+  }
+
+  // -- capture ---------------------------------------------------------------
+
+  /**
+   * §6.3's flow with one order choice surfaced in the report: probe mime
+   * (no side effects) → getUserMedia (permission) → create the take — so
+   * the common permission-denied failure leaves no empty open take
+   * behind. `beginTake` then wires recorder → queue → wake lock →
+   * heartbeat.
+   *
+   * @param {"video" | "voice"} k
+   */
+  async function startRecording(k) {
+    if (recorder !== null) return; // already recording — double-tap guard
+    const chosenMime = pickMime(k, probe);
+    if (chosenMime === null) {
+      // §6.7: no supported mime on this device — plain-language page
+      showState("below-floor");
+      return;
+    }
+    let localStream;
+    try {
+      localStream = await mediaDevices.getUserMedia(captureConstraints(k));
+    } catch (err) {
+      showCaptureFailure(err, k);
+      return;
+    }
+    let takeIdFromServer;
+    try {
+      const res = await fetchJson("/api/takes", {
+        method: "POST",
+        body: JSON.stringify({ token, kind: k }),
+      });
+      if (res.status === 201 && res.json !== null && typeof res.json.takeId === "string") {
+        takeIdFromServer = res.json.takeId;
+      } else {
+        stopTracks(localStream);
+        showCreateFailure(res);
+        return;
+      }
+    } catch {
+      stopTracks(localStream);
+      showCreateFailure(null);
+      return;
+    }
+    beginTake(k, chosenMime, localStream, takeIdFromServer);
+  }
+
+  /** §6.7 camera-permission row: plain-language re-allow instructions. */
+  function showCaptureFailure(err, k) {
+    const what = k === "voice" ? "microphone" : "camera";
+    if (err instanceof Error && err.name === "NotAllowedError") {
+      showError(
+        `The ${what} is turned off for this page. Tap the little ${what} icon in your browser's address bar, choose "Allow", then try again.`,
+      );
+      return;
+    }
+    if (err instanceof Error && err.name === "NotFoundError") {
+      const other = k === "video" ? "Just use my voice" : "Record a video";
+      showError(`We couldn't find a ${what} on this device — you could try "${other}" instead.`);
+      return;
+    }
+    showError(`We couldn't start the ${what} — please try again, or ask Josh for help.`);
+  }
+
+  /** The server's own plain-language refusal (e.g. the 429 daily-limit copy) when present. */
+  function showCreateFailure(res) {
+    if (res !== null && res.status === 429 && res.text !== "") {
+      showError(res.text);
+      return;
+    }
+    showError("We couldn't start the recording — please check your internet and try again.");
+  }
+
+  function beginTake(k, chosenMime, localStream, id) {
+    kind = k;
+    mime = chosenMime;
+    stream = localStream;
+    takeId = id;
+    totalPushed = 0;
+    ackedBytes = 0;
+    overflowed = false;
+    concluded = false;
+    warnedAtCap = false;
+
+    stopStatusPoll();
+    el("saved-watch").hidden = true;
+    el("interrupted-watch").hidden = true;
+    el("cap-warning").hidden = true;
+    el("saving-note").hidden = true;
+    el("nothing-lost").hidden = true;
+    el("stop-button").disabled = false;
+
+    queue = createUploadQueue({
+      post: createChunkPost({
+        fetchFn,
+        timeoutMs: CHUNK_POST_TIMEOUT_MS,
+        // the page's durable-bytes truth: the server's own offset, from
+        // 200/409 nextOffsets and 410 savedBytes alike
+        onServerOffset: (bytes) => {
+          if (bytes > ackedBytes) ackedBytes = bytes;
+        },
+      }),
+      takeUrl: `/api/takes/${takeId}`,
+      maxBatchBytes: MAX_BATCH_BYTES,
+      capBytes: QUEUE_CAP_BYTES,
+      // §6.7 network-down-over-cap: politely stop and finalize
+      onOverflow: () => {
+        overflowed = true;
+        void conclude({ interrupted: true, reason: "network" });
+      },
+      sha256Hex: defaultSha256Hex,
+    });
+
+    recorder = new MediaRecorderCtor(stream, recorderOptions(kind, mime));
+    recorder.ondataavailable = (event) => {
+      if (event.data !== null && event.data.size > 0) {
+        totalPushed += event.data.size;
+        queue.push(event.data);
+      }
+    };
+    recorder.onerror = () => {
+      void conclude({ interrupted: true, reason: "interrupted" });
+    };
+    for (const track of stream.getTracks()) {
+      // C3: the OS revoking camera/mic is an interruption, not an error
+      track.onended = () => {
+        void conclude({ interrupted: true, reason: "interrupted" });
+      };
+    }
+
+    if (kind === "video") {
+      el("waveform").hidden = true;
+      el("preview").hidden = false;
+      el("preview").srcObject = stream;
+    } else {
+      // §6.2: voice is State 2 with a waveform and no preview
+      el("preview").hidden = true;
+      el("preview").srcObject = null;
+      el("waveform").hidden = false;
+      startWaveform(stream);
+    }
+
+    el("elapsed").textContent = "0:00";
+    startedAt = Date.now();
+    recorder.start(1000); // 1 s timeslice (§6.3 order 3)
+
+    void requestWakeLock();
+    heartbeatTimer = setInterval(() => void sendHeartbeat(), heartbeatIntervalMs());
+    elapsedTimer = setInterval(onTick, 250);
+    showState("recording");
+  }
+
+  function clearTakeTimers() {
+    if (heartbeatTimer !== null) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    if (elapsedTimer !== null) {
+      clearInterval(elapsedTimer);
+      elapsedTimer = null;
+    }
+  }
+
+  function onTick() {
+    const elapsed = Date.now() - startedAt;
+    el("elapsed").textContent = formatElapsed(elapsed);
+    // §6.7 network-drop row: bytes piling up = saving is waiting
+    if (!concluded) {
+      el("saving-note").hidden = queue.bufferedBytes() < STILL_SAVING_THRESHOLD_BYTES;
+    }
+    const phase = takeCapPhase(elapsed);
+    if (phase === "warn") {
+      if (!warnedAtCap) {
+        warnedAtCap = true;
+        el("cap-warning").hidden = false;
+      }
+    } else if (phase === "stop") {
+      // the 60-minute take cap — a normal finish (§6.7 "second take file")
+      void conclude({ interrupted: false, reason: "cap" });
+    }
+  }
+
+  /**
+   * §6.3 order 7: the 15 s liveness ping. 410 means the server finalized
+   * under us (the backstop won a network-drop race) — stop and show the
+   * honest minutes. A network failure is silence: the server's backstop
+   * owns it.
+   */
+  async function sendHeartbeat() {
+    if (takeId === null || concluded) return;
+    try {
+      const res = await fetchJson(`/api/takes/${takeId}/heartbeat`, {
+        method: "PUT",
+        timeoutMs: HEARTBEAT_TIMEOUT_MS,
+      });
+      if (res.status === 410 && res.json !== null && typeof res.json.savedBytes === "number") {
+        void conclude({ interrupted: true, reason: "gone", savedBytes: res.json.savedBytes });
+      }
+    } catch {
+      // offline heartbeats are exactly the silence the backstop watches
+    }
+  }
+
+  // -- wake lock (§6.3 order 5, C3) -----------------------------------------
+
+  async function requestWakeLock() {
+    const wakeLock = win !== null && win.navigator ? win.navigator.wakeLock : null;
+    if (wakeLock === null || wakeLock === undefined || typeof wakeLock.request !== "function") {
+      return; // unsupported: degrade silently, no badge
+    }
+    if (wakeSentinel !== null && wakeSentinel.released !== true) {
+      updateWakeBadge(); // already held — never stack sentinels
+      return;
+    }
+    try {
+      wakeSentinel = await wakeLock.request("screen");
+    } catch {
+      wakeSentinel = null;
+    }
+    updateWakeBadge();
+    if (wakeSentinel !== null && typeof wakeSentinel.addEventListener === "function") {
+      wakeSentinel.addEventListener("release", updateWakeBadge);
+    }
+  }
+
+  function updateWakeBadge() {
+    const held = wakeSentinel !== null && wakeSentinel.released !== true;
+    el("wake-badge").hidden = !held;
+  }
+
+  function releaseWakeLock() {
+    if (wakeSentinel === null) return;
+    try {
+      void wakeSentinel.release();
+    } catch {
+      // already gone — the badge update below is the truth
+    }
+    wakeSentinel = null;
+    updateWakeBadge();
+  }
+
+  // -- voice waveform ---------------------------------------------------------
+
+  function startWaveform(localStream) {
+    if (AudioContextCtor === null || AudioContextCtor === undefined) return;
+    try {
+      audioCtx = new AudioContextCtor();
+      const source = audioCtx.createMediaStreamSource(localStream);
+      const analyser = audioCtx.createAnalyser();
+      analyser.fftSize = 512;
+      source.connect(analyser);
+      const bins = new Uint8Array(analyser.fftSize);
+      const canvas = el("waveform");
+      const ctx2d = canvas.getContext("2d");
+      const draw = () => {
+        if (audioCtx === null) return;
+        analyser.getByteTimeDomainData(bins);
+        const w = canvas.width;
+        const h = canvas.height;
+        ctx2d.fillStyle = "#ffffff";
+        ctx2d.fillRect(0, 0, w, h);
+        ctx2d.strokeStyle = "#a8001a";
+        ctx2d.lineWidth = 3;
+        ctx2d.beginPath();
+        for (let i = 0; i < bins.length; i += 1) {
+          const x = (i / (bins.length - 1)) * w;
+          const y = h / 2 + ((bins[i] - 128) / 128) * (h / 2 - 4);
+          if (i === 0) ctx2d.moveTo(x, y);
+          else ctx2d.lineTo(x, y);
+        }
+        ctx2d.stroke();
+        rafId = requestAnimationFrame(draw);
+      };
+      draw();
+    } catch {
+      audioCtx = null; // the mic still records; the page just shows no wave
+    }
+  }
+
+  function stopWaveform() {
+    if (rafId !== 0) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    if (audioCtx !== null) {
+      try {
+        void audioCtx.close();
+      } catch {
+        // closing an already-closed context is fine
+      }
+      audioCtx = null;
+    }
+  }
+
+  // -- concluding a take ------------------------------------------------------
+
+  /**
+   * The one funnel for every way a take ends — the stop button, the
+   * 60-minute cap, track.onended, recorder.onerror, pagehide, the queue's
+   * overflow, and the heartbeat's 410. Re-entrant-safe (first caller
+   * wins); heartbeats stop here, which is what arms the server's 30-min
+   * backstop as the bound on a stuck flush.
+   *
+   * @param {{interrupted: boolean, reason: "finished" | "cap" | "interrupted" | "network" | "gone",
+   *   savedBytes?: number, pagehide?: boolean}} opts
+   */
+  async function conclude(opts) {
+    if (concluded) return;
+    concluded = true;
+    const { interrupted, reason, savedBytes, pagehide = false } = opts;
+    const elapsed = Date.now() - startedAt;
+
+    clearTakeTimers();
+    el("stop-button").disabled = true;
+    releaseWakeLock();
+    stopWaveform();
+    // detach the interruption sources first so our own stop() cannot
+    // re-enter conclude; ondataavailable stays — the final chunk matters
+    recorder.onerror = null;
+    for (const track of stream.getTracks()) track.onended = null;
+
+    if (pagehide) {
+      // The page is dying — best effort only: stop capture (the final
+      // chunk lands if it can) and finalize with a keepalive request,
+      // which survives the page. No UI: the next load's banner/history
+      // states what was actually saved (§6.7).
+      try {
+        if (recorder.state !== "inactive") recorder.stop();
+      } catch {
+        // already gone
+      }
+      void fetchJson(`/api/takes/${takeId}/finish`, {
+        method: "POST",
+        body: JSON.stringify({ durationMs: Math.max(MIN_FINISH_DURATION_MS, elapsed), mime }),
+        keepalive: true,
+      }).catch(() => {});
+      return;
+    }
+
+    // Stop the recorder and wait for its final chunk to reach the queue
+    // (dataavailable precedes the stop event — and for MP4 the closing
+    // moov atom rides in that final chunk, so it must be flushed).
+    await new Promise((resolve) => {
+      recorder.onstop = () => resolve();
+      if (recorder.state === "inactive") resolve();
+      else {
+        try {
+          recorder.stop();
+        } catch {
+          resolve();
+        }
+      }
+    });
+    for (const track of stream.getTracks()) track.stop();
+    el("preview").srcObject = null;
+
+    if (reason === "network") {
+      // §6.7: "Take finalized with what's uploaded." Show the screen at
+      // once — the person is told their internet paused NOW, not after a
+      // finish that may take 30 s to fail on a dead network — then
+      // finalize in the background. Do NOT await the flush: the queue
+      // keeps retrying its held bytes; if the network returns before the
+      // backstop, they land on this still-open take; otherwise its 410
+      // ends the queue quietly.
+      el("saving-note").hidden = true;
+      showInterrupted(reason, estimateMinutes(ackedBytes, kind), false);
+      void attemptFinish(Math.max(MIN_FINISH_DURATION_MS, estimateDurationMs(ackedBytes, kind)));
+      return;
+    }
+
+    if (reason === "gone") {
+      // the server finalized under us (§6.3's 410) — it is already done;
+      // say exactly how many minutes were saved, full stop (§6.2)
+      const bytes = typeof savedBytes === "number" ? savedBytes : ackedBytes;
+      showInterrupted(reason, estimateMinutes(bytes, kind), false);
+      return;
+    }
+
+    // finished / cap / interrupted: drain the queue, then finalize.
+    // This await is §6.7's "Your story is still saving… (it will wait)":
+    // flush() resolves when everything acks, or when the take dies (the
+    // backstop's 410 ends the queue) — never rejects.
+    el("saving-note").textContent = "Your story is still saving… (it will wait)";
+    el("saving-note").hidden = false;
+    await queue.flush();
+    el("saving-note").hidden = true;
+
+    // The honest flushed flag: every recorded byte was acked by the
+    // server, and nothing was dropped by the cap.
+    const flushed = !overflowed && ackedBytes >= totalPushed;
+    const minutes = flushed ? Math.round(elapsed / 60_000) : estimateMinutes(ackedBytes, kind);
+    const durationMs = Math.max(
+      MIN_FINISH_DURATION_MS,
+      flushed ? elapsed : estimateDurationMs(ackedBytes, kind),
+    );
+    await attemptFinish(durationMs);
+    if (interrupted) {
+      showInterrupted(reason, minutes, flushed);
+    } else {
+      showSaved(minutes, takeId);
+    }
+  }
+
+  /**
+   * finish, tolerated: 202 = finalizing (the poll takes over); 410 = the
+   * backstop already finalized it (fine — the poll finds it); a network
+   * failure leaves the take open, and the backstop owns it. durationMs
+   * and mime are metadata — the server's pipeline trusts only its own
+   * ffprobe (§6.3 order 2), so estimates are honest enough here.
+   *
+   * @param {number} durationMs
+   */
+  async function attemptFinish(durationMs) {
+    try {
+      await fetchJson(`/api/takes/${takeId}/finish`, {
+        method: "POST",
+        body: JSON.stringify({ durationMs, mime }),
+      });
+    } catch {
+      // the take stays open; the server's backstop finalizes it
+    }
+  }
+
+  /**
+   * The stop button — §6.2's one primary action in State 2.
+   * @returns {Promise<void>}
+   */
+  async function stopRecording() {
+    await conclude({ interrupted: false, reason: "finished" });
+  }
+
+  // -- final screens + the Watch poll ---------------------------------------
+
+  /**
+   * §6.2 State 3. "Saved" shows the moment the take is durable
+   * server-side (finish's 202); the Watch button fades in when the poll
+   * sees status saved + watchUrl.
+   *
+   * @param {number} minutes
+   * @param {string} id
+   */
+  function showSaved(minutes, id) {
+    el("saved-title").textContent = `✔ Saved, ${person.name}.`;
+    el("saved-line").textContent = savedLine(minutes);
+    el("saved-watch").hidden = true;
+    showState("saved");
+    startStatusPoll(id, el("saved-watch"));
+  }
+
+  /**
+   * The interrupted variant of State 3 (§6.2/§6.7). "Nothing was lost" is
+   * rendered only when interruptedCopy says so.
+   *
+   * @param {"interrupted" | "network" | "gone"} reason
+   * @param {number} minutes
+   * @param {boolean} flushed
+   */
+  function showInterrupted(reason, minutes, flushed) {
+    const copy = interruptedCopy({ reason, minutes, flushed });
+    el("interrupted-title").textContent = copy.title;
+    el("interrupted-line").textContent = copy.detail;
+    el("nothing-lost").hidden = !copy.nothingLost;
+    el("interrupted-watch").hidden = true;
+    showState("interrupted");
+    if (takeId !== null) startStatusPoll(takeId, el("interrupted-watch"));
+  }
+
+  /**
+   * Poll take status for the Watch button: 2 s × 5, then 10 s, paused
+   * while hidden, capped at MAX_POLL_ATTEMPTS (~9.5 min — beyond that
+   * the greeting's history list is the durable place the link appears).
+   *
+   * @param {string} id
+   * @param {HTMLElement} anchor
+   */
+  function startStatusPoll(id, anchor) {
+    stopStatusPoll();
+    pollTakeId = id;
+    pollAnchor = anchor;
+    pollAttempt = 0;
+    pollRunning = true;
+    schedulePoll(statusPollDelayMs(1));
+  }
+
+  function schedulePoll(ms) {
+    pollTimer = setTimeout(() => void runPoll(), ms);
+  }
+
+  async function runPoll() {
+    if (!pollRunning) return;
+    pollAttempt += 1;
+    if (pollAttempt > MAX_POLL_ATTEMPTS) {
+      pollRunning = false;
+      return;
+    }
+    try {
+      const res = await fetchJson(`/api/takes/${pollTakeId}`, { timeoutMs: POLL_TIMEOUT_MS });
+      if (
+        res.status === 200 &&
+        res.json !== null &&
+        res.json.status === "saved" &&
+        typeof res.json.watchUrl === "string" &&
+        res.json.watchUrl !== ""
+      ) {
+        pollAnchor.href = res.json.watchUrl;
+        pollAnchor.hidden = false;
+        pollRunning = false;
+        return;
+      }
+      // finalizing / open / odd — keep waiting
+    } catch {
+      // next attempt
+    }
+    if (pollRunning) schedulePoll(statusPollDelayMs(pollAttempt));
+  }
+
+  function stopStatusPoll() {
+    pollRunning = false;
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  // -- reset / navigation -----------------------------------------------------
+
+  /**
+   * "Record another" / "Done" / "That's enough for today" — back to the
+   * greeting with fresh person data (new history, new banner state).
+   */
+  async function resetToGreeting() {
+    if (recorder !== null && !concluded) {
+      // unreachable through the UI (buttons live on final screens);
+      // safety for a future caller
+      void conclude({ interrupted: false, reason: "finished" });
+    }
+    recorder = null;
+    stream = null;
+    queue = null;
+    takeId = null;
+    stopStatusPoll();
+    await loadPerson();
+  }
+
+  // -- page lifecycle -----------------------------------------------------------
+
+  function onPageHide() {
+    if (recorder === null || concluded) return;
+    void conclude({ interrupted: true, reason: "interrupted", pagehide: true });
+  }
+
+  function onVisibilityChange() {
+    if (doc.visibilityState === "visible") {
+      // §6.3 order 5: re-request the wake lock when we come back
+      if (recorder !== null && !concluded) {
+        void requestWakeLock();
+      }
+      // resume a poll paused by hiding
+      if (pollRunning && pollTimer === null) {
+        schedulePoll(statusPollDelayMs(Math.max(1, pollAttempt)));
+      }
+    } else if (pollTimer !== null) {
+      // gentle: never poll from a hidden tab
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  function wireStaticButtons() {
+    el("record-video").addEventListener("click", () => void startRecording("video"));
+    el("record-voice").addEventListener("click", () => void startRecording("voice"));
+    el("stop-button").addEventListener("click", () => void stopRecording());
+    el("record-another").addEventListener("click", () => void resetToGreeting());
+    el("done-button").addEventListener("click", () => void resetToGreeting());
+    el("interrupted-record-another").addEventListener("click", () => void resetToGreeting());
+    el("interrupted-enough").addEventListener("click", () => void resetToGreeting());
+    el("banner-keep").addEventListener("click", () => void keepOpenTake());
+    el("banner-dismiss").addEventListener("click", () => {
+      // not "delete" — v1 never deletes: the take stops being heartbeated,
+      // and the server's 30-minute backstop finalizes it (§6.7's data column)
+      el("open-take-banner").hidden = true;
+      bannerTake = null;
+    });
+    el("error-retry").addEventListener("click", () => win.location.reload());
+    // Left deliberately inert (their flows are later tasks, per the plan):
+    //   - "Lost your link? We can email you a code." → Task 8's email-code flow
+    //   - "Not right? Ask Josh to delete" → Task 12's delete-request endpoint
+  }
+
+  /** Entry point — reads the token from the URL, probes the floor, loads the person. */
+  async function boot() {
+    wireStaticButtons();
+    win.addEventListener("pagehide", onPageHide);
+    doc.addEventListener("visibilitychange", onVisibilityChange);
+
+    token = parseToken(win.location.pathname);
+    if (token === null) {
+      showError("This link isn't working — ask Josh to re-send it.");
+      return;
+    }
+    // §6.7's ancient-browser row: no MediaRecorder, or no supported mime
+    // at all → the plain-language "please use another device" page
+    if (
+      MediaRecorderCtor === null ||
+      (pickMime("video", probe) === null && pickMime("voice", probe) === null)
+    ) {
+      showState("below-floor");
+      return;
+    }
+    await loadPerson();
+  }
+
+  return { boot, startRecording, stopRecording };
+}
+
+// The browser boot: Node imports never see a document, so this is inert
+// under node --test; in the page it wires everything up.
+if (typeof document !== "undefined" && typeof location !== "undefined") {
+  createRecorderPage().boot();
+}

@@ -476,6 +476,23 @@ test("statics serve from web/ with Content-Type by extension; missing files 404"
   });
 });
 
+test("the recorder page's script serves as JavaScript (Task 2's carry-forward)", async () => {
+  await withServer(async (f) => {
+    // the page shell actually references the script
+    const page = await get(`${f.publicUrl}/r/${f.token}`);
+    assert.ok(page.body.includes('src="/recorder.js"'), "the page must reference /recorder.js");
+
+    // …and the script serves with a real Content-Type — a mis-typed .js
+    // would break the page silently
+    const js = await get(`${f.publicUrl}/recorder.js`);
+    assert.equal(js.status, 200);
+    assert.match(js.contentType ?? "", /^text\/javascript/);
+    // statics never carry cache headers (the /api/ no-store contract)
+    assert.equal(js.cacheControl, null);
+    assert.ok(js.body.length > 0);
+  });
+});
+
 test("the admin server 404s everything until Task 12 replaces it", async () => {
   await withServer(async (f) => {
     for (const path of ["/", "/api/people", "/anything/at/all"]) {

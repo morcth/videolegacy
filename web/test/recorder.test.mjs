@@ -1,0 +1,343 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  MIME_LADDERS,
+  bannerLine,
+  captureConstraints,
+  createChunkPost,
+  estimateDurationMs,
+  estimateMinutes,
+  formatElapsed,
+  formatHistoryDate,
+  heartbeatIntervalMs,
+  interruptedCopy,
+  parseToken,
+  pickMime,
+  recorderOptions,
+  savedLine,
+  statusPollDelayMs,
+  takeCapPhase,
+} from "../recorder.js";
+
+// ---------------------------------------------------------------------------
+// The mime probe ladder (spec §6.3 order of operations 2, Global Constraints)
+// ---------------------------------------------------------------------------
+
+test("the mime ladder is verbatim from the spec's Global Constraints", () => {
+  assert.deepEqual(MIME_LADDERS.video, [
+    'video/mp4;codecs="avc1.42E01E,mp4a.40.2"',
+    "video/mp4",
+    "video/webm;codecs=vp8,opus",
+  ]);
+  assert.deepEqual(MIME_LADDERS.voice, [
+    'audio/mp4;codecs=mp4a.40.2"',
+    "audio/webm;codecs=opus",
+  ]);
+});
+
+test("pickMime walks the video ladder: mp4-codecs → mp4 → webm → null", () => {
+  assert.equal(pickMime("video", () => true), 'video/mp4;codecs="avc1.42E01E,mp4a.40.2"');
+  assert.equal(pickMime("video", (t) => t === "video/mp4"), "video/mp4");
+  assert.equal(
+    pickMime("video", (t) => t === "video/webm;codecs=vp8,opus"),
+    "video/webm;codecs=vp8,opus",
+  );
+  assert.equal(pickMime("video", () => false), null);
+});
+
+test("pickMime walks the voice ladder: audio/mp4-codecs → audio/webm → null", () => {
+  assert.equal(pickMime("voice", () => true), 'audio/mp4;codecs=mp4a.40.2"');
+  assert.equal(pickMime("voice", (t) => t === "audio/webm;codecs=opus"), "audio/webm;codecs=opus");
+  assert.equal(pickMime("voice", () => false), null);
+});
+
+test("pickMime is a runtime probe, never an assumption — the device is actually asked", () => {
+  const asked = [];
+  pickMime("video", (t) => {
+    asked.push(t);
+    return false;
+  });
+  // stops at the first supported rung; here it must have tried all three
+  assert.deepEqual(asked, MIME_LADDERS.video);
+
+  const early = [];
+  pickMime("voice", (t) => {
+    early.push(t);
+    return true;
+  });
+  assert.deepEqual(early, ['audio/mp4;codecs=mp4a.40.2"']);
+});
+
+// ---------------------------------------------------------------------------
+// Heartbeat cadence (spec §6.3 order of operations 7)
+// ---------------------------------------------------------------------------
+
+test("heartbeat cadence is 15 seconds", () => {
+  assert.equal(heartbeatIntervalMs(), 15_000);
+});
+
+// ---------------------------------------------------------------------------
+// "Nothing was lost" copy rule (spec §6.2, §6.7)
+// ---------------------------------------------------------------------------
+
+test("'Nothing was lost' appears ONLY when the queue flushed (flushed === true)", () => {
+  const flushed = interruptedCopy({ reason: "interrupted", minutes: 4, flushed: true });
+  assert.equal(flushed.nothingLost, true);
+
+  const unflushed = interruptedCopy({ reason: "interrupted", minutes: 4, flushed: false });
+  assert.equal(unflushed.nothingLost, false);
+});
+
+test("nothing is ever claimed on the overflow or backstop paths, even if told flushed", () => {
+  assert.equal(interruptedCopy({ reason: "network", minutes: 2, flushed: true }).nothingLost, false);
+  assert.equal(interruptedCopy({ reason: "gone", minutes: 2, flushed: true }).nothingLost, false);
+});
+
+test("interrupted copy names the saved minutes for each interruption path", () => {
+  const stop = interruptedCopy({ reason: "interrupted", minutes: 4, flushed: false });
+  assert.equal(stop.title, "Your recording stopped early");
+  assert.equal(stop.detail, "But 4 minutes of story were saved.");
+
+  const net = interruptedCopy({ reason: "network", minutes: 2, flushed: false });
+  assert.equal(net.title, "Your internet paused");
+  assert.equal(net.detail, "We saved 2 minutes.");
+
+  const gone = interruptedCopy({ reason: "gone", minutes: 7, flushed: false });
+  assert.equal(gone.title, "Your recording stopped early");
+  assert.equal(gone.detail, "7 minutes of story were saved.");
+});
+
+test("one minute reads as a minute; less than half a minute reads as less than a minute", () => {
+  assert.equal(
+    interruptedCopy({ reason: "interrupted", minutes: 1, flushed: true }).detail,
+    "But 1 minute of story was saved.",
+  );
+  assert.equal(
+    interruptedCopy({ reason: "network", minutes: 0, flushed: false }).detail,
+    "We saved less than a minute.",
+  );
+});
+
+test("the saved screen's minutes line agrees in number and verb", () => {
+  assert.equal(savedLine(7), "7 minutes of story are safe.");
+  assert.equal(savedLine(1), "1 minute of story is safe.");
+  assert.equal(savedLine(0), "Less than a minute of story is safe.");
+});
+
+test("the reload banner states the minutes saved from earlier", () => {
+  assert.equal(bannerLine(4), "We saved 4 minutes from earlier.");
+  assert.equal(bannerLine(1), "We saved 1 minute from earlier.");
+  assert.equal(bannerLine(0), "We saved less than a minute from earlier.");
+});
+
+// ---------------------------------------------------------------------------
+// Take-cap thresholds (spec §6.3: warn at 58 min, stop at 60)
+// ---------------------------------------------------------------------------
+
+test("take cap: ok before 58 minutes, warn at 58, stop at 60", () => {
+  assert.equal(takeCapPhase(0), "ok");
+  assert.equal(takeCapPhase(57 * 60_000 + 59_999), "ok");
+  assert.equal(takeCapPhase(58 * 60_000), "warn");
+  assert.equal(takeCapPhase(59 * 60_000 + 59_999), "warn");
+  assert.equal(takeCapPhase(60 * 60_000), "stop");
+  assert.equal(takeCapPhase(61 * 60_000), "stop");
+});
+
+// ---------------------------------------------------------------------------
+// Elapsed digits and history dates (spec §6.2 State 2 / State 1)
+// ---------------------------------------------------------------------------
+
+test("elapsed digits count total minutes so the 60:00 cap reads literally", () => {
+  assert.equal(formatElapsed(0), "0:00");
+  assert.equal(formatElapsed(7_000), "0:07");
+  assert.equal(formatElapsed(65_000), "1:05");
+  assert.equal(formatElapsed(600_000), "10:00");
+  assert.equal(formatElapsed(3_600_000), "60:00");
+});
+
+test("history dates read as 'Mon DD' with the year only when it isn't this one", () => {
+  const now = new Date("2026-12-13T12:00:00Z");
+  assert.equal(formatHistoryDate("2026-12-01T12:00:00Z", now), "Dec 01");
+  assert.equal(formatHistoryDate("2026-01-31T12:00:00Z", now), "Jan 31");
+  assert.equal(formatHistoryDate("2025-03-05T12:00:00Z", now), "Mar 05, 2025");
+  assert.equal(formatHistoryDate("not a date", now), "");
+});
+
+// ---------------------------------------------------------------------------
+// Capture constraints and recorder options (spec §6.3 order 1 and 3)
+// ---------------------------------------------------------------------------
+
+test("capture constraints are exactly the spec's getUserMedia shape", () => {
+  assert.deepEqual(captureConstraints("video"), {
+    video: {
+      width: { ideal: 1280 },
+      height: { ideal: 720 },
+      frameRate: { ideal: 30 },
+      facingMode: "user",
+    },
+    audio: { echoCancellation: true, noiseSuppression: true },
+  });
+  assert.deepEqual(captureConstraints("voice"), {
+    audio: { echoCancellation: true, noiseSuppression: true },
+  });
+});
+
+test("MediaRecorder options carry the spec's explicit bitrates per kind", () => {
+  assert.deepEqual(recorderOptions("video", "video/mp4"), {
+    mimeType: "video/mp4",
+    videoBitsPerSecond: 1_500_000,
+    audioBitsPerSecond: 96_000,
+  });
+  assert.deepEqual(recorderOptions("voice", "audio/webm;codecs=opus"), {
+    mimeType: "audio/webm;codecs=opus",
+    audioBitsPerSecond: 64_000,
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Saved-minutes estimation from durable bytes (reload banner, 410 paths)
+// ---------------------------------------------------------------------------
+
+test("saved minutes are estimated from durable bytes at the capture bitrate", () => {
+  const videoMinute = 199_500 * 60; // 1.5 Mbps video + 96 kbps audio, one minute
+  assert.equal(estimateMinutes(videoMinute, "video"), 1);
+  assert.equal(estimateMinutes(30 * videoMinute, "video"), 30);
+  assert.equal(estimateMinutes(0, "video"), 0);
+
+  const voiceMinute = 8_000 * 60; // 64 kbps voice, one minute
+  assert.equal(estimateMinutes(voiceMinute, "voice"), 1);
+  assert.equal(estimateMinutes(0, "voice"), 0);
+});
+
+test("estimated duration maps bytes back to milliseconds for finish", () => {
+  assert.equal(estimateDurationMs(199_500 * 60, "video"), 60_000);
+  assert.equal(estimateDurationMs(8_000 * 90, "voice"), 90_000);
+  assert.equal(estimateDurationMs(0, "video"), 0);
+});
+
+// ---------------------------------------------------------------------------
+// Token resolution from the page URL (/r/:token)
+// ---------------------------------------------------------------------------
+
+test("the token comes from the /r/:token page URL", () => {
+  assert.equal(parseToken("/r/mom-abcdefghjkmnp"), "mom-abcdefghjkmnp");
+  assert.equal(parseToken("/r/"), null);
+  assert.equal(parseToken("/"), null);
+  assert.equal(parseToken("/r/a/b"), null);
+  assert.equal(parseToken("/api/person"), null);
+});
+
+// ---------------------------------------------------------------------------
+// Status-poll cadence for the Watch button (latitude — pinned so it stays gentle)
+// ---------------------------------------------------------------------------
+
+test("status polling starts quick, then settles to a gentle cadence", () => {
+  assert.equal(statusPollDelayMs(1), 2_000);
+  assert.equal(statusPollDelayMs(5), 2_000);
+  assert.equal(statusPollDelayMs(6), 10_000);
+  assert.equal(statusPollDelayMs(50), 10_000);
+});
+
+// ---------------------------------------------------------------------------
+// The chunk POST wrapper (Task 5 carry-forward: the page owns timeout/abort)
+// ---------------------------------------------------------------------------
+
+/** Minimal Response-like for the wrapper's fake fetch. */
+function fakeResponse(status, body) {
+  return { status, ok: status < 400, text: async () => body };
+}
+
+test("the wrapper maps 200/409/410 onto the queue's PostResult and reports the server offset", async () => {
+  const calls = [];
+  const offsets = [];
+  const post = createChunkPost({
+    fetchFn: async (url, init) => {
+      calls.push({ url, init });
+      return fakeResponse(200, JSON.stringify({ nextOffset: 5 }));
+    },
+    timeoutMs: 1_000,
+    onServerOffset: (n) => offsets.push(n),
+  });
+
+  const res = await post("/api/takes/t1/chunk?offset=0", new Blob(["abc"]), { "x-sha256": "ff" });
+  assert.deepEqual(res, { status: 200, nextOffset: 5 });
+  assert.deepEqual(offsets, [5]);
+  assert.equal(calls[0].url, "/api/takes/t1/chunk?offset=0");
+  assert.equal(calls[0].init.method, "PUT");
+  assert.equal(calls[0].init.headers["x-sha256"], "ff");
+
+  const resync = createChunkPost({
+    fetchFn: async () => fakeResponse(409, JSON.stringify({ nextOffset: 12 })),
+    timeoutMs: 1_000,
+  });
+  assert.deepEqual(await resync("/x", new Blob(["a"]), { "x-sha256": "1" }), { status: 409, nextOffset: 12 });
+
+  // 410's savedBytes ride along as nextOffset — the queue ignores it, the page reads it
+  const gone = createChunkPost({
+    fetchFn: async () => fakeResponse(410, JSON.stringify({ status: "finalizing", savedBytes: 40 })),
+    timeoutMs: 1_000,
+    onServerOffset: (n) => offsets.push(n),
+  });
+  assert.deepEqual(await gone("/x", new Blob(["a"]), { "x-sha256": "1" }), { status: 410, nextOffset: 40 });
+  assert.deepEqual(offsets, [5, 40]);
+});
+
+test("other statuses (429, 413, 5xx) pass through resolved — the queue classifies them", async () => {
+  const post = createChunkPost({
+    fetchFn: async () => fakeResponse(429, "Too many requests right now — please wait a minute."),
+    timeoutMs: 1_000,
+  });
+  const res = await post("/x", new Blob(["a"]), { "x-sha256": "1" });
+  assert.equal(res.status, 429);
+  assert.equal(res.nextOffset, 0);
+});
+
+/**
+ * A post that must reject: assert it rejects PROMPTLY rather than hanging
+ * the suite when the timeout regresses.
+ */
+async function mustReject(promise, ms = 800) {
+  const outcome = await Promise.race([
+    promise.then(
+      () => "resolved",
+      () => "rejected",
+    ),
+    new Promise((resolve) => setTimeout(() => resolve("hung"), ms)),
+  ]);
+  assert.equal(outcome, "rejected", `the post must reject (it ${outcome})`);
+}
+
+test("a never-settling POST rejects after the wrapper's timeout — the queue can retry", async () => {
+  const post = createChunkPost({ fetchFn: () => new Promise(() => {}), timeoutMs: 60 });
+  await mustReject(post("/x", new Blob(["a"]), { "x-sha256": "1" }));
+});
+
+test("the timeout owns the stall even when the fetch honors the abort signal", async () => {
+  const post = createChunkPost({
+    fetchFn: (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal.addEventListener("abort", () => reject(new Error("aborted")));
+      }),
+    timeoutMs: 60,
+  });
+  await mustReject(post("/x", new Blob(["a"]), { "x-sha256": "1" }));
+});
+
+test("a response arriving after the timeout is treated as a failed send", async () => {
+  const post = createChunkPost({
+    fetchFn: () => new Promise((resolve) => setTimeout(() => resolve(fakeResponse(200, "{}")), 300)),
+    timeoutMs: 60,
+  });
+  await mustReject(post("/x", new Blob(["a"]), { "x-sha256": "1" }));
+});
+
+test("a plain network rejection surfaces as a rejection for the queue's retry path", async () => {
+  const post = createChunkPost({
+    fetchFn: async () => {
+      throw new Error("offline");
+    },
+    timeoutMs: 1_000,
+  });
+  await mustReject(post("/x", new Blob(["a"]), { "x-sha256": "1" }));
+});

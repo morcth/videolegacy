@@ -4,10 +4,219 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Family Stories</title>
+  <!-- Neutral metadata only: no person's name, no hint of what was recorded. -->
   <meta property="og:title" content="Family Stories">
+  <meta property="og:description" content="Record a story for someone you love.">
+  <style>
+    /* §6.2: big type (≥18pt = 24px), high contrast, one-handed, one primary
+       action per state. No share affordance anywhere. */
+    :root {
+      --ink: #1b1b1b;        /* 15.9:1 on paper */
+      --quiet: #59595e;      /* 7.2:1 on paper */
+      --accent: #a8001a;     /* 7.4:1 on paper; white text on it 7.4:1 */
+      --accent-soft: #f2b8bf;
+      --paper: #ffffff;
+      --banner-bg: #fff7e0;
+      --banner-border: #d9b64a;
+    }
+    * { box-sizing: border-box; }
+    html { -webkit-text-size-adjust: 100%; }
+    body {
+      margin: 0;
+      background: var(--paper);
+      color: var(--ink);
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      font-size: 24px; /* the ≥18pt floor; quiet lines stay at this size */
+      line-height: 1.45;
+    }
+    main { max-width: 36rem; margin: 0 auto; padding: 2rem 1.25rem 3.5rem; }
+    h1 { font-size: 2.1rem; line-height: 1.15; margin: 0 0 1rem; }
+    h2 { font-size: 1.3rem; margin: 2.25rem 0 .75rem; }
+    p { margin: .65rem 0; }
+    .quiet { color: var(--quiet); }
+    .center { text-align: center; }
+
+    /* One primary action per state; every touch target ≥ 64px tall. */
+    button, a.button {
+      font: inherit;
+      font-size: 1.15rem;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: .6rem;
+      min-height: 64px;
+      width: 100%;
+      margin: .6rem 0;
+      padding: .8rem 1.25rem;
+      border-radius: 16px;
+      border: 3px solid var(--ink);
+      cursor: pointer;
+      text-decoration: none;
+    }
+    button.primary, a.button.primary {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
+    }
+    button.outline { background: transparent; color: var(--ink); }
+    button.quiet-button {
+      background: transparent;
+      color: var(--quiet);
+      border: none;
+      font-size: 1rem;
+      min-height: 48px;
+      text-decoration: underline;
+    }
+    button:disabled { opacity: .5; cursor: default; }
+
+    /* State 2: live preview in a pulsing red border, huge elapsed digits. */
+    .frame {
+      border: 7px solid var(--accent);
+      border-radius: 24px;
+      padding: 6px;
+      animation: pulse 1.8s ease-in-out infinite;
+    }
+    @keyframes pulse {
+      0%, 100% { border-color: var(--accent); }
+      50% { border-color: var(--accent-soft); }
+    }
+    #preview {
+      display: block;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      border-radius: 16px;
+      background: #000;
+      object-fit: cover;
+      transform: scaleX(-1); /* a mirror feels like a selfie */
+    }
+    #waveform { display: block; width: 100%; height: auto; border-radius: 16px; }
+    #elapsed {
+      font-size: 4.2rem;
+      font-variant-numeric: tabular-nums;
+      text-align: center;
+      margin: .75rem 0 .25rem;
+    }
+    .badge {
+      display: inline-block;
+      font-size: 1rem;
+      color: var(--quiet);
+      border: 2px solid #cfcfd4;
+      border-radius: 999px;
+      padding: .2rem 1rem;
+    }
+    .warning {
+      background: var(--banner-bg);
+      border: 3px solid var(--banner-border);
+      border-radius: 16px;
+      padding: .75rem 1rem;
+      margin: .75rem 0;
+    }
+
+    /* The reload banner (§6.7 tab-discard row). */
+    .banner {
+      background: var(--banner-bg);
+      border: 3px solid var(--banner-border);
+      border-radius: 16px;
+      padding: 1rem;
+      margin: 1rem 0 1.5rem;
+    }
+    .banner button { min-height: 56px; font-size: 1rem; }
+
+    /* History rows (§6.2 State 1): plain rows, no media of ours. */
+    #history-list { list-style: none; margin: 0; padding: 0; }
+    #history-list li {
+      padding: .75rem 0;
+      border-bottom: 2px solid #e8e8ec;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: .35rem;
+    }
+    #history-list a { color: var(--accent); font-weight: 600; text-decoration: none; }
+
+    [hidden] { display: none !important; }
+  </style>
 </head>
 <body>
-  <div id="app"></div>
+  <main id="app">
+
+    <!-- §6.7 below-floor page: no MediaRecorder / no supported mime. -->
+    <section id="state-below-floor" hidden>
+      <h1>Let's use a different device.</h1>
+      <p>This one can't record a story here.</p>
+      <p class="quiet">Please use another phone, tablet, or computer — or ask Josh for help.</p>
+    </section>
+
+    <!-- Plain-language failure screen (load errors, dead link, permission). -->
+    <section id="state-error" hidden>
+      <h1>Hmm.</h1>
+      <p id="error-copy"></p>
+      <button id="error-retry" class="primary" hidden>Try again</button>
+    </section>
+
+    <!-- §6.2 State 1 — greeting. -->
+    <section id="state-greeting" hidden>
+      <h1 id="greeting-title">Hi. 💜</h1>
+      <p>Tell a story they can watch when they're grown up.</p>
+
+      <!-- §6.7 tab-discard row: "We saved N minutes from earlier" + choices -->
+      <div id="open-take-banner" class="banner" hidden>
+        <p id="banner-line">We saved some of your story from earlier.</p>
+        <button id="banner-keep" class="primary">Keep it</button>
+        <button id="banner-dismiss" class="outline">Not now</button>
+      </div>
+
+      <button id="record-video" class="primary">⏺&nbsp; Record a video</button>
+      <button id="record-voice" class="outline">🎙&nbsp; Just use my voice</button>
+
+      <p class="quiet">It's saved as you talk. Nothing for you to send.</p>
+
+      <section id="history" hidden>
+        <h2>Your stories so far:</h2>
+        <ul id="history-list"></ul>
+      </section>
+
+      <!-- Task 8 wires this line's email-code flow; inert until then. -->
+      <p id="lost-link" class="quiet">Lost your link? We can email you a code.</p>
+    </section>
+
+    <!-- §6.2 State 2 — recording. -->
+    <section id="state-recording" hidden>
+      <div class="frame">
+        <video id="preview" autoplay muted playsinline></video>
+        <canvas id="waveform" width="640" height="140" hidden></canvas>
+      </div>
+      <div id="elapsed">0:00</div>
+      <p class="quiet center">Your story is saving as you go.</p>
+      <p id="saving-note" class="quiet center" hidden>Your story is still saving… (it will wait)</p>
+      <p id="cap-warning" class="warning" hidden>Two minutes left — let's continue in a new video after this one.</p>
+      <p class="center"><span id="wake-badge" class="badge" hidden>Keeping your screen awake</span></p>
+      <button id="stop-button" class="primary">⏹&nbsp; I'm finished</button>
+    </section>
+
+    <!-- §6.2 State 3 — saved. -->
+    <section id="state-saved" hidden>
+      <h1 id="saved-title">✔ Saved.</h1>
+      <p id="saved-line">Your story is safe.</p>
+      <p class="quiet">You can close this page now — or record another.</p>
+      <a id="saved-watch" class="button primary" href="#" hidden>▶&nbsp; Watch it</a>
+      <button id="record-another" class="outline">⏺&nbsp; Record another</button>
+      <button id="done-button" class="outline">Done</button>
+      <!-- Task 12 wires this control with its delete-request endpoint; inert until then. -->
+      <button id="delete-request" class="quiet-button">Not right? Ask Josh to delete</button>
+    </section>
+
+    <!-- §6.2's interrupted variant of State 3. -->
+    <section id="state-interrupted" hidden>
+      <h1 id="interrupted-title">Your recording stopped early</h1>
+      <p id="interrupted-line">Some of your story was saved.</p>
+      <p id="nothing-lost" class="quiet" hidden>Nothing was lost.</p>
+      <button id="interrupted-record-another" class="primary">⏺&nbsp; Record another</button>
+      <button id="interrupted-enough" class="outline">That's enough for today</button>
+      <a id="interrupted-watch" class="button outline" href="#" hidden>▶&nbsp; Watch it</a>
+    </section>
+
+  </main>
   <script type="module" src="/recorder.js"></script>
 </body>
 </html>
