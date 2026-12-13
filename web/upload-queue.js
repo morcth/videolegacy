@@ -13,7 +13,13 @@
  * push. Buffering is capped at `capBytes` (I1): the push that would put
  * bufferedBytes over the cap fires `onOverflow()` exactly once and is
  * dropped — and every push after it is dropped silently — so memory stays
- * bounded at ~cap + one in-flight batch even if the page misbehaves. The
+ * at ~cap + one in-flight batch even if the page misbehaves, plus one
+ * transient ≤ maxBatchBytes ArrayBuffer copy while a batch's digest is
+ * being computed (the plan-pinned sha256Hex(buf) interface and
+ * WebCrypto's non-streaming digest require materializing the combined
+ * batch; peak ≤ capBytes + 2 × maxBatchBytes, GC-reclaimable once the
+ * digest resolves, worst-case-only — full maxBatchBytes batches form
+ * only when the network is slower than capture). The
  * queue never stops itself: the page's `onOverflow` callback (Task 6)
  * politely stops recording and finalizes; `stop()` is the page's lever.
  *
@@ -83,9 +89,10 @@
  *   same drain. Covers data pushed before the drain moment; pushes that
  *   arrive after it need a fresh flush().
  * @property {() => number} bufferedBytes Bytes waiting in the FIFO,
- *   excluding the batch currently being sent (so total memory held is
+ *   excluding the batch currently being sent (so memory held is
  *   bufferedBytes() + at most one in-flight batch ≤ capBytes +
- *   maxBatchBytes).
+ *   maxBatchBytes — plus a transient ≤ maxBatchBytes arrayBuffer copy
+ *   while a batch is being digested: peak capBytes + 2 × maxBatchBytes).
  * @property {() => number} queued Blob entries in the FIFO (an oversized
  *   blob counts as its sliced parts), excluding the in-flight batch.
  * @property {() => void} stop The page's lever: halt sending and retrying
@@ -278,11 +285,15 @@ export function createUploadQueue(opts) {
           takeBatch();
         }
         const batch = /** @type {{blob: Blob, start: number, digest: string | null}} */ (inFlight);
+        // The digest await sits OUTSIDE the inner try on purpose: a
+        // rejecting sha256Hex is an internal failure, not a network one —
+        // it must fall to the outer catch's clean end (endQueue), never
+        // the backoff retry loop.
+        if (batch.digest === null) {
+          batch.digest = await sha256Hex(new Uint8Array(await batch.blob.arrayBuffer()));
+        }
+        if (ended) return;
         try {
-          if (batch.digest === null) {
-            batch.digest = await sha256Hex(new Uint8Array(await batch.blob.arrayBuffer()));
-          }
-          if (ended) return;
           const res = await post(`${takeUrl}/chunk?offset=${batch.start}`, batch.blob, {
             "x-sha256": batch.digest,
           });
@@ -302,8 +313,9 @@ export function createUploadQueue(opts) {
         }
       }
     } catch {
-      // Not a post failure (those are caught just above): an internal one.
-      // End cleanly so the page can finalize what was uploaded.
+      // Not a post failure (those are caught just above): an internal
+      // one — e.g. a rejecting sha256Hex. End cleanly so the page can
+      // finalize what was uploaded.
       endQueue();
     } finally {
       pumping = false;

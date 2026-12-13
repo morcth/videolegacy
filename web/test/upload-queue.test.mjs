@@ -412,3 +412,66 @@ test("a single blob larger than the cap is refused whole — I1's memory bound w
   assert.equal(calls.length, 0); // nothing was sent — the page's onOverflow stops the take
   assert.equal(queue.bufferedBytes(), 0);
 });
+
+test("a rejecting sha256Hex ends the queue cleanly (no POSTs, no retry loop, flush settles)", async () => {
+  // A digest failure is an internal failure, not a network one: it must
+  // reach the clean-end fail-safe (endQueue → flush settles, buffer
+  // discarded) — never the backoff retry loop.
+  let digestCalls = 0;
+  const sha = async () => {
+    digestCalls += 1;
+    throw new Error("subtle unavailable");
+  };
+  const { post, calls } = makePost();
+  const queue = makeQueue({ post, sha });
+  try {
+    queue.push(new Blob([pattern(4096, 1)]));
+    const settled = await Promise.race([
+      queue.flush().then(() => true),
+      settle(100).then(() => false),
+    ]);
+    assert.equal(settled, true, "flush() must settle promptly when the digest fails (a retry loop never settles)");
+    assert.equal(calls.length, 0, "zero POSTs — the batch never reached the wire");
+    assert.equal(digestCalls, 1, "the digest is attempted exactly once — no backoff retry loop");
+    assert.equal(queue.bufferedBytes(), 0, "buffer discarded");
+    queue.push(new Blob([pattern(512, 2)])); // dropped after the end
+    await settle();
+    assert.equal(calls.length, 0);
+    assert.equal(queue.queued(), 0);
+  } finally {
+    queue.stop(); // under the pre-fix code this halts the retry loop so the file can exit
+  }
+});
+
+test("a throwing onOverflow callback is swallowed without breaking the data path", async () => {
+  const g = gate();
+  const { post, calls } = makePost([gatedOk(g)]);
+  let overflowFired = 0;
+  const queue = makeQueue({
+    post,
+    capBytes: 4 * 1024,
+    maxBatchBytes: 2 * 1024,
+    onOverflow: () => {
+      overflowFired += 1;
+      throw new Error("page callback bug"); // if unswallowed, this escapes push() and fails the test
+    },
+  });
+
+  const c1 = pattern(1024, 1);
+  queue.push(new Blob([c1])); // healthy start: this batch is in flight against the well-behaved post
+  for (let i = 2; i <= 5; i++) queue.push(new Blob([pattern(1024, i)])); // fills the buffer to exactly the cap
+  queue.push(new Blob([pattern(1024, 6)])); // the crossing push — onOverflow throws inside push()
+  assert.equal(overflowFired, 1); // fired once; no exception escaped push()
+  queue.push(new Blob([pattern(1024, 7)])); // dropped silently — memory stays bounded
+  assert.equal(overflowFired, 1);
+  assert.equal(queue.bufferedBytes(), 4 * 1024);
+
+  const flushing = queue.flush();
+  g.release(); // the in-flight batch acks and the queue keeps draining what it holds
+  await flushing;
+  assert.equal(calls.length, 3); // c1, then c2+c3, then c4+c5 — the data path survived the throw
+  assert.ok(bytesEqual(calls[0].bytes, c1));
+  assert.equal(queue.bufferedBytes(), 0);
+  queue.push(new Blob([pattern(512, 8)])); // still dropped after the overflow
+  assert.equal(queue.bufferedBytes(), 0);
+});
