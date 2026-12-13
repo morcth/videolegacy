@@ -97,6 +97,16 @@ function takeRow(dbPath, takeId) {
   }
 }
 
+/** The take's pipeline event kinds, in order (read-only connection). */
+function takeEventKinds(dbPath, takeId) {
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    return db.prepare("SELECT kind FROM events WHERE take_id = ? ORDER BY id").all(takeId).map((e) => e.kind);
+  } finally {
+    db.close();
+  }
+}
+
 test("full flow: fake camera → chunks ≤ 15 MB → one intact, ffprobe-valid file → Saved", async ({ page }) => {
   const rt = runtime();
   const token = await freshLink(rt);
@@ -292,10 +302,12 @@ test("sustained chunk failure stops politely at the queue cap (§6.7 network dow
   // §6.7's data column: "take finalized with what's uploaded" (here:
   // nothing was acked) — the page's background finish after the stop.
   // The take reaches finalizing and the Task-9 pipeline picks it up
-  // immediately: a 0-byte take is the pinned empty-file disposition
-  // (`failed` + an `empty-take` event, nothing deleted), so polling to
-  // `failed` proves BOTH that the finish landed and that the worker
-  // processed the take honestly.
+  // immediately: every chunk PUT was aborted, and ingest creates the take
+  // file only on the first successful append, so this take's file was
+  // never created — the pinned missing-file disposition (`failed` + a
+  // `take-file-missing` event, nothing deleted), so polling to `failed`
+  // proves BOTH that the finish landed and that the worker processed
+  // the take honestly.
   expect(takeId).not.toBe("");
   await expect
     .poll(
@@ -306,6 +318,9 @@ test("sustained chunk failure stops politely at the queue cap (§6.7 network dow
       { timeout: 10_000 },
     )
     .toBe("failed");
+  // self-verifying comment: the disposition above is the one that actually
+  // fired — the missing-file event, not the empty-file one
+  expect(takeEventKinds(rt.dbPath, takeId)).toContain("take-file-missing");
 });
 
 test("portrait: the preview dominates the recording state — centered, no dead space (pilot finding)", async ({ page }) => {
