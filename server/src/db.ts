@@ -401,11 +401,14 @@ export class Db {
    * The day's byte cap is enforced HERE, at commit: the sum is re-read
    * inside the transaction, so it is serialized with every other commit
    * and an append whose fast-path pre-check raced a sibling take's
-   * commit cannot slip past the cap. `sum` counts the person's today
-   * takes including this take's current bytes; this commit replaces
+   * commit cannot slip past the cap. `sum` counts the person's takes
+   * that started today, including this take's current bytes if — and
+   * only if — the take itself started today; this commit then replaces
    * those with `offset + length` (which is also how the crash window's
-   * orphaned file bytes come to count). Over the limit → the
-   * transaction rolls back and `DailyByteLimitError` propagates.
+   * orphaned file bytes come to count). A take from before midnight is
+   * not in `sum` at all: nothing to replace, and its appends count
+   * fully against today's budget. Over the limit → the transaction
+   * rolls back and `DailyByteLimitError` propagates.
    */
   recordChunk(
     takeId: string,
@@ -421,7 +424,8 @@ export class Db {
         throw new Error(`recordChunk: no take ${takeId}`);
       }
       const sum = (this.stmt.sumTakeBytesToday.get(row.person_id, dayCap.day) as { total: number }).total;
-      if (sum - row.bytes + (offset + length) > dayCap.limit) {
+      const takeBytesToday = row.started_at.slice(0, 10) === dayCap.day ? row.bytes : 0;
+      if (sum - takeBytesToday + (offset + length) > dayCap.limit) {
         throw new DailyByteLimitError(row.person_id, dayCap.day);
       }
       this.stmt.insertJournal.run(takeId, offset, length, sha256);

@@ -171,7 +171,13 @@ class IngestStore implements Ingest {
     // Order is deliberate: the day's budget is checked before the offset,
     // so a mismatched offset under an exhausted budget is 429 (stop for
     // the day), not a 409 that would resync the client into the same wall.
-    if (this.db.sumTakeBytesToday(take.person_id, utcDay()) + body.length > DAILY_BYTES_LIMIT) {
+    // The condition is the commit's: a take that started today has its
+    // accumulated bytes replaced by the new total; a take from before
+    // midnight is not in today's sum, and its appends count fully.
+    const day = utcDay();
+    const sumToday = this.db.sumTakeBytesToday(take.person_id, day);
+    const takeBytesToday = take.started_at.slice(0, 10) === day ? take.bytes : 0;
+    if (sumToday - takeBytesToday + (offset + body.length) > DAILY_BYTES_LIMIT) {
       return { status: "limited", nextOffset: size };
     }
     if (offset !== size) {

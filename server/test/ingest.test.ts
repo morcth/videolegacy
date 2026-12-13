@@ -949,12 +949,13 @@ test("the daily byte cap is enforced at commit: a cross-take race cannot slip pa
   }
 });
 
-test("a commit-time cap breach (the crash window's orphaned bytes count at commit) → 429 over HTTP", async () => {
+test("the crash window's orphaned bytes count against the day's budget → 429 over HTTP", async () => {
   await withServer(async (f) => {
     const takeId = await createTakeHttp(f);
     // crash-window state: the file holds bytes the journal never committed
     writeFileSync(takeFile(f, takeId), Buffer.alloc(8, 0x61));
-    // a sibling take leaves just enough budget to pass the fast-path check…
+    // a sibling take leaves just enough budget to pass without the
+    // orphaned bytes…
     seedTake(f, {
       id: "hhhhhhhhhhhhhhh0",
       personId: f.person.id,
@@ -962,7 +963,8 @@ test("a commit-time cap breach (the crash window's orphaned bytes count at commi
       startedAt: todayIso(),
       bytes: DAILY_BYTES_LIMIT - 10,
     });
-    // …but the 8 orphaned bytes plus this 5-byte chunk put the commit over
+    // …but the 8 orphaned bytes plus this 5-byte chunk put the day's
+    // budget over
     const res = await putChunk(f, takeId, 8, Buffer.from("12345"));
     assert.equal(res.status, 429, `expected 429, got ${res.status}: ${res.body}`);
     assert.equal(res.body, DAILY_LIMIT_BODY);
@@ -1062,6 +1064,128 @@ test("the byte-cap check precedes the offset check: a stale offset under an exha
     assert.equal(res.body, DAILY_LIMIT_BODY);
     // and the refused request never touched the file
     assert.deepEqual(readFileSync(takeFile(f, takeId)), Buffer.from("abcde"));
+  });
+});
+
+// --- fix round 2: midnight-crossing takes count their appends against today ---
+
+test("a midnight-crossing take's appends count fully against today: over rejects, exactly-at-limit accepts", async () => {
+  await withIngest(async (f) => {
+    // started yesterday carrying near-limit bytes — yesterday's budget,
+    // never subtracted from today's headroom
+    seedTake(f, {
+      id: "kkkkkkkkkkkkkkk0",
+      personId: f.person.id,
+      status: "open",
+      startedAt: yesterdayIso(),
+      bytes: DAILY_BYTES_LIMIT - 10,
+    });
+    // a today-take leaves exactly 5 bytes of today's headroom
+    seedTake(f, {
+      id: "n0n0n0n0n0n0n0n0",
+      personId: f.person.id,
+      status: "open",
+      startedAt: todayIso(),
+      bytes: DAILY_BYTES_LIMIT - 5,
+    });
+
+    // over: sumToday (LIMIT−5) + (offset 0 + length 6) = LIMIT+1
+    const overBody = Buffer.alloc(6, 1);
+    const over = await f.ingest.appendChunk("kkkkkkkkkkkkkkk0", 0, overBody, sha256(overBody));
+    assert.deepEqual(over, { status: "limited", nextOffset: 0 });
+    assert.ok(!existsSync(takeFile(f, "kkkkkkkkkkkkkkk0")), "a refused body never reaches the file");
+
+    // under: sumToday (LIMIT−5) + (offset 0 + length 5) = exactly the limit
+    const underBody = Buffer.alloc(5, 2);
+    const at = await f.ingest.appendChunk("kkkkkkkkkkkkkkk0", 0, underBody, sha256(underBody));
+    assert.deepEqual(at, { status: "appended", nextOffset: 5 });
+    assert.deepEqual(readFileSync(takeFile(f, "kkkkkkkkkkkkkkk0")), underBody);
+    assert.equal(takeRow(f, "kkkkkkkkkkkkkkk0")?.bytes, 5);
+    assert.equal(journalCount(f, "kkkkkkkkkkkkkkk0"), 1);
+  });
+});
+
+test("the commit-time check attributes a midnight-crossing take's appends to today (not its yesterday row bytes)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "videolegacy-cap2-"));
+  const db = openDb(join(dir, "test.db"), "http://localhost:9999");
+  try {
+    const person = db.createPerson("Ada Lovelace");
+    const seed = (id: string, startedAt: string, bytes: number): void => {
+      const raw = new Database(join(dir, "test.db"));
+      try {
+        raw
+          .prepare(
+            `INSERT INTO takes (id, person_id, kind, status, started_at, bytes, mime, watch_url)
+             VALUES (?, ?, 'video', 'open', ?, ?, NULL, NULL)`,
+          )
+          .run(id, person.id, startedAt, bytes);
+      } finally {
+        raw.close();
+      }
+    };
+    const yesterdayTake = "qqqqqqqqqqqqqqq0";
+    seed(yesterdayTake, yesterdayIso(), DAILY_BYTES_LIMIT - 10);
+    // the sibling exhausts the day's budget mid-append — after the
+    // fast-path pre-check (which passed: yesterday's row bytes are not in
+    // today's sum, and must not be subtracted from it), before the commit:
+    // exactly the race the transactional check closes
+    const files: IngestFileOps = {
+      async open() {
+        return {
+          async write() {
+            seed("r0r0r0r0r0r0r0r0", todayIso(), DAILY_BYTES_LIMIT);
+            return { bytesWritten: 0 };
+          },
+          async sync() {},
+          async close() {},
+        };
+      },
+    };
+    const ingest = createIngest({ db, dataDir: dir, files });
+    const body = Buffer.from("overnight");
+    await assert.rejects(
+      ingest.appendChunk(yesterdayTake, 0, body, sha256(body)),
+      DailyByteLimitError,
+    );
+    // nothing committed: the yesterday row's near-limit bytes are intact
+    assert.equal(db.getTake(yesterdayTake)?.bytes, DAILY_BYTES_LIMIT - 10);
+    const raw = new Database(join(dir, "test.db"));
+    try {
+      const n = (
+        raw.prepare("SELECT COUNT(*) AS n FROM chunk_journal WHERE take_id = ?").get(yesterdayTake) as { n: number }
+      ).n;
+      assert.equal(n, 0);
+    } finally {
+      raw.close();
+    }
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a take that started today still has its accumulated bytes replaced, not double-counted", async () => {
+  await withIngest(async (f) => {
+    const created = f.ingest.createTake(f.person.id, "video");
+    assert.ok("take" in created);
+    const takeId = created.take.id;
+    seedTake(f, {
+      id: "sssssssssssssss0",
+      personId: f.person.id,
+      status: "open",
+      startedAt: todayIso(),
+      bytes: DAILY_BYTES_LIMIT - 12,
+    });
+    const a = Buffer.from("aaaaaa");
+    const b = Buffer.from("bbbbbb");
+    const first = await f.ingest.appendChunk(takeId, 0, a, sha256(a));
+    assert.deepEqual(first, { status: "appended", nextOffset: 6 });
+    // (LIMIT−12) + 6 is committed so far; the second append replaces the
+    // take's own 6 bytes with its new total 12 → exactly the limit
+    const second = await f.ingest.appendChunk(takeId, 6, b, sha256(b));
+    assert.deepEqual(second, { status: "appended", nextOffset: 12 });
+    assert.deepEqual(readFileSync(takeFile(f, takeId)), Buffer.concat([a, b]));
+    assert.equal(journalCount(f, takeId), 2);
   });
 });
 
