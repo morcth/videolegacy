@@ -1,22 +1,22 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
-import type { Server } from "node:http";
+import http, { type Server } from "node:http";
 import Database from "better-sqlite3";
 import { loadConfig } from "../src/config.js";
 import type { Config } from "../src/config.js";
-import { openDb } from "../src/db.js";
-import type { Db, Person } from "../src/db.js";
+import { DailyByteLimitError, Db, openDb, type Person } from "../src/db.js";
 import { createHttpServer } from "../src/http.js";
 import {
   createIngest,
   DAILY_BYTES_LIMIT,
   DAILY_TAKE_LIMIT,
   type Ingest,
+  type IngestFileOps,
 } from "../src/ingest.js";
 
 const ALPHABET = "023456789abcdefghjkmnpqrstuvwxyz";
@@ -822,3 +822,246 @@ test("journal, file, and byte counts survive a close/reopen; retries stay idempo
     rmSync(env.dir, { recursive: true, force: true });
   }
 });
+
+// --- review round 1: I2 ordering proof, commit-time cap, early-error drain, order pins ---
+
+/** Records each journal commit, so the I2 test can see fsync-vs-commit ordering. */
+class JournalRecorder extends Db {
+  constructor(
+    path: string,
+    private readonly ops: string[],
+  ) {
+    super(path, "http://localhost:9999");
+  }
+
+  override recordChunk(
+    takeId: string,
+    offset: number,
+    length: number,
+    sha256: string,
+    keep: number,
+    dayCap: { day: string; limit: number },
+  ): void {
+    this.ops.push("journal-commit");
+    super.recordChunk(takeId, offset, length, sha256, keep, dayCap);
+  }
+}
+
+test("I2 order of operations: file write and fsync precede the journal commit, which precedes the response", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "videolegacy-i2-"));
+  const ops: string[] = [];
+  const db = new JournalRecorder(join(dir, "test.db"), ops);
+  try {
+    const person = db.createPerson("Ada Lovelace");
+    // a recording fs seam: production behavior is byte-identical, but every
+    // file operation is captured so the ordering can be asserted
+    const files: IngestFileOps = {
+      async open(_path, flags) {
+        ops.push(`open ${flags}`);
+        return {
+          async write(buffer) {
+            ops.push(`write ${buffer.length}`);
+            return { bytesWritten: buffer.length };
+          },
+          async sync() {
+            ops.push("sync");
+          },
+          async close() {
+            ops.push("close");
+          },
+        };
+      },
+    };
+    const ingest = createIngest({ db, dataDir: dir, files });
+    const created = ingest.createTake(person.id, "video");
+    assert.ok("take" in created);
+
+    const body = Buffer.from("i2-order");
+    const append = ingest.appendChunk(created.take.id, 0, body, sha256(body));
+    void append.then(
+      () => ops.push("resolve"),
+      () => ops.push("reject"),
+    );
+    assert.deepEqual(await append, { status: "appended", nextOffset: 8 });
+    // the accepted-chunk contract, end to end: append-only fd, write,
+    // fsync, close, journal commit — and only then does the caller's
+    // promise resolve (the 200 follows it)
+    assert.deepEqual(ops, ["open a", "write 8", "sync", "close", "journal-commit", "resolve"]);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the daily byte cap is enforced at commit: a cross-take race cannot slip past it", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "videolegacy-cap-"));
+  const db = openDb(join(dir, "test.db"), "http://localhost:9999");
+  try {
+    const person = db.createPerson("Ada Lovelace");
+    // the sibling take exhausts the day's budget mid-append — after the
+    // fast-path pre-check, before the commit: exactly the cross-take race
+    // the transactional check exists to close
+    const files: IngestFileOps = {
+      async open() {
+        return {
+          async write() {
+            const raw = new Database(join(dir, "test.db"));
+            try {
+              raw
+                .prepare(
+                  `INSERT INTO takes (id, person_id, kind, status, started_at, bytes, mime, watch_url)
+                   VALUES ('ggggggggggggggg0', ?, 'video', 'open', ?, ?, NULL, NULL)`,
+                )
+                .run(person.id, todayIso(), DAILY_BYTES_LIMIT);
+            } finally {
+              raw.close();
+            }
+            return { bytesWritten: 0 };
+          },
+          async sync() {},
+          async close() {},
+        };
+      },
+    };
+    const ingest = createIngest({ db, dataDir: dir, files });
+    const created = ingest.createTake(person.id, "video");
+    assert.ok("take" in created);
+
+    const body = Buffer.from("raced!");
+    await assert.rejects(
+      ingest.appendChunk(created.take.id, 0, body, sha256(body)),
+      DailyByteLimitError,
+    );
+    // the refused append committed nothing
+    assert.equal(db.getTake(created.take.id)?.bytes, 0);
+    const raw = new Database(join(dir, "test.db"));
+    try {
+      const n = (
+        raw.prepare("SELECT COUNT(*) AS n FROM chunk_journal WHERE take_id = ?").get(created.take.id) as { n: number }
+      ).n;
+      assert.equal(n, 0);
+    } finally {
+      raw.close();
+    }
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a commit-time cap breach (the crash window's orphaned bytes count at commit) → 429 over HTTP", async () => {
+  await withServer(async (f) => {
+    const takeId = await createTakeHttp(f);
+    // crash-window state: the file holds bytes the journal never committed
+    writeFileSync(takeFile(f, takeId), Buffer.alloc(8, 0x61));
+    // a sibling take leaves just enough budget to pass the fast-path check…
+    seedTake(f, {
+      id: "hhhhhhhhhhhhhhh0",
+      personId: f.person.id,
+      status: "open",
+      startedAt: todayIso(),
+      bytes: DAILY_BYTES_LIMIT - 10,
+    });
+    // …but the 8 orphaned bytes plus this 5-byte chunk put the commit over
+    const res = await putChunk(f, takeId, 8, Buffer.from("12345"));
+    assert.equal(res.status, 429, `expected 429, got ${res.status}: ${res.body}`);
+    assert.equal(res.body, DAILY_LIMIT_BODY);
+    assert.equal(res.cacheControl, "no-store");
+    // the refused append committed nothing
+    assert.equal(takeRow(f, takeId)?.bytes, 0);
+    assert.equal(journalCount(f, takeId), 0);
+  });
+});
+
+test("early 400s drain the request body — one connection serves the whole exchange", async () => {
+  await withServer(async (f) => {
+    let connections = 0;
+    f.publicServer.on("connection", () => {
+      connections++;
+    });
+    // one keep-alive socket, max 1: every request below must ride it — a
+    // 400 that tears the connection down would force a second open
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+    const request = (
+      method: string,
+      path: string,
+      headers: Record<string, string>,
+      body?: Buffer,
+    ): Promise<{ status: number; body: string }> =>
+      new Promise((resolve, reject) => {
+        const r = http.request(`${f.publicUrl}${path}`, { method, agent, headers }, (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (c: Buffer) => chunks.push(c));
+          res.on("end", () =>
+            resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") }),
+          );
+        });
+        r.on("error", reject);
+        if (body !== undefined) {
+          r.end(body);
+        } else {
+          r.end();
+        }
+      });
+    try {
+      const created = await request(
+        "POST",
+        "/api/takes",
+        { "content-type": "application/json" },
+        Buffer.from(JSON.stringify({ token: f.token, kind: "video" })),
+      );
+      assert.equal(created.status, 201);
+      const takeId = (JSON.parse(created.body) as { takeId: string }).takeId;
+      const bulky = Buffer.alloc(1024 * 1024, 0x63);
+
+      const badOffset = await request(
+        "PUT",
+        `/api/takes/${takeId}/chunk?offset=abc`,
+        { "x-sha256": sha256(bulky) },
+        bulky,
+      );
+      assert.equal(badOffset.status, 400);
+      assert.equal(badOffset.body, INTEGRITY_BODY);
+
+      const missingSha = await request("PUT", `/api/takes/${takeId}/chunk?offset=0`, {}, bulky);
+      assert.equal(missingSha.status, 400);
+      assert.equal(missingSha.body, INTEGRITY_BODY);
+
+      // the take still works — on the same, never-torn-down connection
+      const fine = Buffer.from("fine");
+      const ok = await request(
+        "PUT",
+        `/api/takes/${takeId}/chunk?offset=0`,
+        { "x-sha256": sha256(fine) },
+        fine,
+      );
+      assert.equal(ok.status, 200);
+      assert.deepEqual(readFileSync(takeFile(f, takeId)), fine);
+      assert.equal(connections, 1, "a drained 400 must not tear down the connection");
+    } finally {
+      agent.destroy();
+    }
+  });
+});
+
+test("the byte-cap check precedes the offset check: a stale offset under an exhausted budget → 429, not 409", async () => {
+  await withServer(async (f) => {
+    const takeId = await createTakeHttp(f);
+    const first = await putChunk(f, takeId, 0, Buffer.from("abcde"));
+    assert.equal(first.status, 200);
+    seedTake(f, {
+      id: "jjjjjjjjjjjjjjj0",
+      personId: f.person.id,
+      status: "open",
+      startedAt: todayIso(),
+      bytes: DAILY_BYTES_LIMIT,
+    });
+    // offset 2 is stale (a 409 alone) — the exhausted budget wins instead
+    const res = await putChunk(f, takeId, 2, Buffer.from("zz"));
+    assert.equal(res.status, 429);
+    assert.equal(res.body, DAILY_LIMIT_BODY);
+    // and the refused request never touched the file
+    assert.deepEqual(readFileSync(takeFile(f, takeId)), Buffer.from("abcde"));
+  });
+});
+

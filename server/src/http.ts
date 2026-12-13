@@ -10,9 +10,9 @@ import { dirname, extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Router } from "./router.js";
 import { hashToken } from "./tokens.js";
-import { createIngest, type Ingest } from "./ingest.js";
+import { createIngest, type AppendResult, type Ingest } from "./ingest.js";
 import type { Config } from "./config.js";
-import type { Db, TakeRow } from "./db.js";
+import { DailyByteLimitError, type Db, type TakeRow } from "./db.js";
 
 /** One row of the person's history: a take whose Drive copy is confirmed. */
 export interface TakeSummary {
@@ -351,12 +351,14 @@ async function serveAppendChunk(
   const offsetRaw = url.searchParams.get("offset");
   const offset = offsetRaw === null ? NaN : Number(offsetRaw);
   if (offsetRaw === null || offsetRaw === "" || !Number.isInteger(offset) || offset < 0) {
+    await drainRequestBody(req);
     plainReply(res, 400, INTEGRITY_BODY);
     return;
   }
   const headerRaw = req.headers["x-sha256"];
   const shaHeader = (Array.isArray(headerRaw) ? headerRaw[0] : headerRaw)?.toLowerCase();
   if (shaHeader === undefined) {
+    await drainRequestBody(req);
     plainReply(res, 400, INTEGRITY_BODY);
     return;
   }
@@ -375,7 +377,18 @@ async function serveAppendChunk(
     plainReply(res, 400, INTEGRITY_BODY);
     return;
   }
-  const result = await ingest.appendChunk(takeId, offset, read.body, actual);
+  let result: AppendResult;
+  try {
+    result = await ingest.appendChunk(takeId, offset, read.body, actual);
+  } catch (err) {
+    if (err instanceof DailyByteLimitError) {
+      // The day's budget ran out between the fast-path pre-check and the
+      // commit — the same plain-language refusal, from the enforcement point.
+      plainReply(res, 429, DAILY_LIMIT_BODY);
+      return;
+    }
+    throw err;
+  }
   switch (result.status) {
     case "unknown":
       plainNotFound(res, true);
@@ -480,6 +493,23 @@ function discard(req: IncomingMessage): Promise<void> {
     req.on("error", () => resolve());
     req.on("close", () => resolve());
   });
+}
+
+/**
+ * Early-error paths answer before reading the body; draining it (bounded,
+ * discarded) first keeps the connection reusable instead of letting the
+ * reply tear it down. Requests that cannot carry a body — no declared
+ * content-length, no chunked transfer — skip it.
+ */
+async function drainRequestBody(req: IncomingMessage): Promise<void> {
+  if (req.headers["transfer-encoding"] !== undefined) {
+    await discard(req);
+    return;
+  }
+  const declared = contentLength(req);
+  if (declared !== null && declared > 0) {
+    await discard(req);
+  }
 }
 
 /** API JSON replies: application/json, no-store (the /api/ contract). */

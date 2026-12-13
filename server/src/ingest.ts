@@ -52,11 +52,32 @@ export interface IngestDeps {
   db: Db;
   /** Root for take files: raw bytes land at `<dataDir>/takes/<takeId>`. */
   dataDir: string;
+  /**
+   * The file operations the append path performs. Defaults to
+   * `node:fs/promises` — production behavior is byte-identical — and
+   * exists so tests can observe the I2 write/fsync/journal ordering.
+   */
+  files?: IngestFileOps;
 }
+
+/** The open-with-append handle the append path writes through. */
+export interface IngestFileHandle {
+  write(buffer: Buffer): Promise<unknown>;
+  sync(): Promise<void>;
+  close(): Promise<void>;
+}
+
+export interface IngestFileOps {
+  open(path: string, flags: "a"): Promise<IngestFileHandle>;
+}
+
+const defaultFileOps: IngestFileOps = {
+  open: (path, flags) => open(path, flags),
+};
 
 /** The take lifecycle's core: creation, the append journal, status reads. */
 export function createIngest(deps: IngestDeps): Ingest {
-  return new IngestStore(deps.db, deps.dataDir);
+  return new IngestStore(deps.db, deps.dataDir, deps.files ?? defaultFileOps);
 }
 
 class IngestStore implements Ingest {
@@ -68,6 +89,7 @@ class IngestStore implements Ingest {
   constructor(
     private readonly db: Db,
     dataDir: string,
+    private readonly files: IngestFileOps,
   ) {
     this.takesDir = join(dataDir, "takes");
   }
@@ -144,6 +166,11 @@ class IngestStore implements Ingest {
       return { status: "appended", nextOffset: offset + body.length };
     }
     const size = this.currentSize(takeId);
+    // Fast path only — recordChunk re-enforces the cap at commit, inside
+    // the transaction, so a concurrent sibling take cannot race past it.
+    // Order is deliberate: the day's budget is checked before the offset,
+    // so a mismatched offset under an exhausted budget is 429 (stop for
+    // the day), not a 409 that would resync the client into the same wall.
     if (this.db.sumTakeBytesToday(take.person_id, utcDay()) + body.length > DAILY_BYTES_LIMIT) {
       return { status: "limited", nextOffset: size };
     }
@@ -157,14 +184,17 @@ class IngestStore implements Ingest {
     // resyncs the client to the file's true end — the accepted bytes are
     // never lost and never appended twice.
     this.ensureTakesDir();
-    const fh = await open(this.takePath(takeId), "a");
+    const fh = await this.files.open(this.takePath(takeId), "a");
     try {
       await fh.write(body);
       await fh.sync();
     } finally {
       await fh.close();
     }
-    this.db.recordChunk(takeId, offset, body.length, sha256, JOURNAL_KEEP);
+    this.db.recordChunk(takeId, offset, body.length, sha256, JOURNAL_KEEP, {
+      day: utcDay(),
+      limit: DAILY_BYTES_LIMIT,
+    });
     return { status: "appended", nextOffset: offset + body.length };
   }
 

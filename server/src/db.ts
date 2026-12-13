@@ -160,6 +160,19 @@ function toPerson(row: PersonRow): Person {
   return person;
 }
 
+/**
+ * Thrown by `recordChunk` when this commit would put the person over
+ * their daily byte cap (spec Global Constraints) — the enforcement at
+ * commit, behind the ingest pre-check's fast path. The route maps it to
+ * the same plain-language 429 the fast path serves.
+ */
+export class DailyByteLimitError extends Error {
+  constructor(personId: number, day: string) {
+    super(`daily byte cap exceeded for person ${personId} on ${day}`);
+    this.name = "DailyByteLimitError";
+  }
+}
+
 export class Db {
   private readonly db: Database.Database;
   private readonly baseUrl: string;
@@ -384,9 +397,33 @@ export class Db {
    * file. The journal can trail the file by at most the in-flight chunk
    * (a crash between fsync and commit), but can never claim bytes the
    * file does not hold.
+   *
+   * The day's byte cap is enforced HERE, at commit: the sum is re-read
+   * inside the transaction, so it is serialized with every other commit
+   * and an append whose fast-path pre-check raced a sibling take's
+   * commit cannot slip past the cap. `sum` counts the person's today
+   * takes including this take's current bytes; this commit replaces
+   * those with `offset + length` (which is also how the crash window's
+   * orphaned file bytes come to count). Over the limit → the
+   * transaction rolls back and `DailyByteLimitError` propagates.
    */
-  recordChunk(takeId: string, offset: number, length: number, sha256: string, keep = 8): void {
+  recordChunk(
+    takeId: string,
+    offset: number,
+    length: number,
+    sha256: string,
+    keep: number,
+    dayCap: { day: string; limit: number },
+  ): void {
     this.db.transaction(() => {
+      const row = this.stmt.getTake.get(takeId) as TakeRow | undefined;
+      if (row === undefined) {
+        throw new Error(`recordChunk: no take ${takeId}`);
+      }
+      const sum = (this.stmt.sumTakeBytesToday.get(row.person_id, dayCap.day) as { total: number }).total;
+      if (sum - row.bytes + (offset + length) > dayCap.limit) {
+        throw new DailyByteLimitError(row.person_id, dayCap.day);
+      }
       this.stmt.insertJournal.run(takeId, offset, length, sha256);
       this.stmt.pruneJournal.run(takeId, takeId, keep);
       this.stmt.setTakeBytes.run(offset + length, takeId);
