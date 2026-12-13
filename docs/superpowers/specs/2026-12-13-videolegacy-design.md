@@ -3,8 +3,11 @@
 Date: 2026-12-13
 Status: **approved** — Josh's approval message, 2026-12-13 ("fold them in
 and proceed"); its five answers are folded into the sections below and
-recorded in the session ledger. Delivery (final, same day): spec lives on
-`main` and is pushed to `origin/main` directly.
+recorded in the session ledger. Delivery (final, after same-day
+corrections): `main` is protected — the spec lands on `staging` (created
+from `origin/main`, unprotected) and Josh merges `staging` → `main`
+himself. Blocked everywhere: `production`, `release`/`release*`, and
+force-push.
 Repo: `videolegacy` (greenfield)
 
 ## 1. Intent
@@ -812,12 +815,14 @@ not latitude):**
   handed back (e.g. `rclone lsjson` of the archive root, a successful
   healthcheck ping, a received test email, a test Telegram message, a
   `files.get` showing the field set).
-- **Delivery (final, superseding the same-day feature-branch + PR answer):
-  push to `origin/main` directly.** This repo has no staging flow and no
-  release flow; Josh removed `main` from the pre-push guard's protected
-  list (dry-run verified). `master`/`staging`/`production`/`release`/
-  `hotfix` remain protected, and **no force-push, ever**. The spec
-  session's local-only rule applied to the design phase, not the build.
+- **Delivery (final, after same-day corrections — local-only →
+  feature-branch + PR → direct-to-main → this): `main` is protected and
+  is never pushed by the builder.** Work lands on `staging` — created
+  from `origin/main`, unprotected — and Josh merges `staging` → `main`
+  himself; a feature branch pushed for Josh's merge is equally valid.
+  Blocked everywhere: `production`, `release`/`release*` — and **no
+  force-push, ever**. The spec session's local-only rule applied to the
+  design phase only.
 
 - HTTP framework (fastify/hono/express), SQLite driver, SMTP library — all
   equivalent here; pick and go.
