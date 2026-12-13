@@ -17,7 +17,9 @@ import {
   DAILY_TAKE_LIMIT,
   type Ingest,
   type IngestFileOps,
+  type Take,
 } from "../src/ingest.js";
+import type { Clock } from "../src/timers.js";
 
 const ALPHABET = "023456789abcdefghjkmnpqrstuvwxyz";
 const TAKE_ID_RE = new RegExp(`^[${ALPHABET}]{16}$`);
@@ -30,6 +32,7 @@ const BODY_TOO_LARGE = "That piece was too big to send — it will be sent in sm
 const INTEGRITY_BODY = "That didn't send quite right — please try again.";
 const DAILY_LIMIT_BODY = "You've recorded a lot today — please continue tomorrow.";
 const CANT_START_BODY = "We couldn't start the recording — please reload the page and try again.";
+const CANT_FINISH_BODY = "We couldn't finish saving that recording — please try again.";
 
 interface Env {
   db: Db;
@@ -176,17 +179,27 @@ interface SeedTake {
   startedAt: string;
   bytes?: number;
   watchUrl?: string | null;
+  /** Liveness stamp for open takes; undefined leaves the column NULL. */
+  lastSeenAt?: string;
+  /** Take length in ms (Task 4's duration column); undefined leaves NULL. */
+  duration?: number;
 }
 
 function seedTake(f: Env, take: SeedTake): void {
-  withRaw(f, (raw) =>
+  withRaw(f, (raw) => {
     raw
       .prepare(
         `INSERT INTO takes (id, person_id, kind, status, started_at, bytes, mime, watch_url)
          VALUES (?, ?, 'video', ?, ?, ?, NULL, ?)`,
       )
-      .run(take.id, take.personId, take.status, take.startedAt, take.bytes ?? 0, take.watchUrl ?? null),
-  );
+      .run(take.id, take.personId, take.status, take.startedAt, take.bytes ?? 0, take.watchUrl ?? null);
+    if (take.lastSeenAt !== undefined) {
+      raw.prepare("UPDATE takes SET last_seen_at = ? WHERE id = ?").run(take.lastSeenAt, take.id);
+    }
+    if (take.duration !== undefined) {
+      raw.prepare("UPDATE takes SET duration = ? WHERE id = ?").run(take.duration, take.id);
+    }
+  });
 }
 
 function setTakeStatus(f: Env, takeId: string, status: string): void {
@@ -202,16 +215,29 @@ interface TakeDbRow {
   bytes: number;
   mime: string | null;
   watch_url: string | null;
+  duration: number | null;
 }
 
 function takeRow(f: Env, takeId: string): TakeDbRow | undefined {
   return withRaw(f, (raw) =>
     raw
       .prepare(
-        "SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url FROM takes WHERE id = ?",
+        "SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url, duration FROM takes WHERE id = ?",
       )
       .get(takeId),
   ) as TakeDbRow | undefined;
+}
+
+/** Task 4's columns, read raw: liveness and duration live outside TakeDbRow's legacy shape. */
+interface TakeLifeRow {
+  last_seen_at: string | null;
+  duration: number | null;
+}
+
+function takeLife(f: Env, takeId: string): TakeLifeRow | undefined {
+  return withRaw(f, (raw) =>
+    raw.prepare("SELECT last_seen_at, duration FROM takes WHERE id = ?").get(takeId),
+  ) as TakeLifeRow | undefined;
 }
 
 function journalCount(f: Env, takeId: string): number {
@@ -297,6 +323,21 @@ async function putChunk(
 
 async function getTakeStatusHttp(f: Fixture, takeId: string): Promise<Reply> {
   return reply(await fetch(`${f.publicUrl}/api/takes/${takeId}`));
+}
+
+async function putHeartbeat(f: Fixture, takeId: string, body?: Buffer): Promise<Reply> {
+  const init: RequestInit = body === undefined ? { method: "PUT" } : { method: "PUT", body };
+  return reply(await fetch(`${f.publicUrl}/api/takes/${takeId}/heartbeat`, init));
+}
+
+async function postFinish(f: Fixture, takeId: string, body: unknown): Promise<Reply> {
+  return reply(
+    await fetch(`${f.publicUrl}/api/takes/${takeId}/finish`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: typeof body === "string" ? body : JSON.stringify(body),
+    }),
+  );
 }
 
 // --- take creation ---
@@ -786,7 +827,7 @@ test("concurrent appends to one take serialize: distinct offsets land in order",
   });
 });
 
-test("journal, file, and byte counts survive a close/reopen; retries stay idempotent", async () => {
+test("accepted chunks survive reopen after simulated crash", async () => {
   const env = makeEnv();
   try {
     const created = env.ingest.createTake(env.person.id, "video");
@@ -802,6 +843,7 @@ test("journal, file, and byte counts survive a close/reopen; retries stay idempo
     try {
       const ingest = createIngest({ db: reopened, dataDir: env.dir });
       assert.deepEqual(readFileSync(takeFile(env, takeId)), Buffer.concat([a, b]));
+      assert.equal(journalCount(env, takeId), 2, "journal rows are intact after the reopen");
 
       // the acked retry of the last chunk is idempotent across the restart
       const retry = await ingest.appendChunk(takeId, 2, b, sha256(b));
@@ -1186,6 +1228,491 @@ test("a take that started today still has its accumulated bytes replaced, not do
     assert.deepEqual(second, { status: "appended", nextOffset: 12 });
     assert.deepEqual(readFileSync(takeFile(f, takeId)), Buffer.concat([a, b]));
     assert.equal(journalCount(f, takeId), 2);
+  });
+});
+
+// --- Task 4: liveness, heartbeat, the 30-minute finalize backstop, finish ---
+
+/** Deterministic time for liveness tests: advance explicitly, never sleep. */
+class FakeClock implements Clock {
+  private current: number;
+
+  constructor(start: number) {
+    this.current = start;
+  }
+
+  now(): number {
+    return this.current;
+  }
+
+  advance(ms: number): void {
+    this.current += ms;
+  }
+}
+
+const FAKE_EPOCH = Date.UTC(2026, 11, 13, 12, 0, 0);
+const MIN = 60_000;
+
+test("a heartbeat resets last_seen_at: 16 min, heartbeat, 20 more → still open; 11 more → finalized", async () => {
+  await withIngest((f) => {
+    const clock = new FakeClock(FAKE_EPOCH);
+    const ingest = createIngest({ db: f.db, dataDir: f.dir, clock });
+    const created = ingest.createTake(f.person.id, "video");
+    assert.ok("take" in created);
+    const takeId = created.take.id;
+
+    clock.advance(16 * MIN);
+    assert.deepEqual(ingest.heartbeat(takeId), { status: "ok" });
+    // liveness is stamped from the ingest's clock — never a SQL default
+    assert.equal(takeLife(f, takeId)?.last_seen_at, new Date(FAKE_EPOCH + 16 * MIN).toISOString());
+
+    // 20 minutes of silence since the heartbeat — under the window
+    clock.advance(20 * MIN);
+    assert.equal(ingest.autoFinalizeStale(30), 0);
+    assert.equal(f.db.getTake(takeId)?.status, "open");
+
+    // 11 more minutes — 31 since the heartbeat — crosses it
+    clock.advance(11 * MIN);
+    assert.equal(ingest.autoFinalizeStale(30), 1);
+    assert.equal(f.db.getTake(takeId)?.status, "finalizing");
+  });
+});
+
+test("a take silent for 10 fake-minutes stays open and keeps accepting chunks (Android lock / network drop — spec §6.3)", async () => {
+  await withIngest(async (f) => {
+    const clock = new FakeClock(FAKE_EPOCH);
+    const ingest = createIngest({ db: f.db, dataDir: f.dir, clock });
+    const created = ingest.createTake(f.person.id, "voice");
+    assert.ok("take" in created);
+    const takeId = created.take.id;
+
+    clock.advance(10 * MIN);
+    assert.equal(ingest.autoFinalizeStale(30), 0, "a 10-minute silence must not end the take");
+    assert.equal(f.db.getTake(takeId)?.status, "open");
+
+    // still live: the queue flushes on unlock/reconnect and the append works
+    const body = Buffer.from("locked-screen-audio");
+    const res = await ingest.appendChunk(takeId, 0, body, sha256(body));
+    assert.deepEqual(res, { status: "appended", nextOffset: body.length });
+  });
+});
+
+test("a take silent for more than 30 fake-minutes is auto-finalized; later appends are gone with savedBytes = the file's bytes", async () => {
+  await withIngest(async (f) => {
+    const finalized: Take[] = [];
+    const clock = new FakeClock(FAKE_EPOCH);
+    const ingest = createIngest({
+      db: f.db,
+      dataDir: f.dir,
+      clock,
+      onFinalize: (take) => finalized.push(take),
+    });
+    const created = ingest.createTake(f.person.id, "video");
+    assert.ok("take" in created);
+    const takeId = created.take.id;
+    const a = Buffer.from("aaaa");
+    const b = Buffer.from("bb");
+    await ingest.appendChunk(takeId, 0, a, sha256(a));
+    await ingest.appendChunk(takeId, 4, b, sha256(b));
+
+    clock.advance(30 * MIN + 1_000);
+    assert.equal(ingest.autoFinalizeStale(30), 1);
+    assert.equal(f.db.getTake(takeId)?.status, "finalizing");
+    assert.equal(takeLife(f, takeId)?.duration, null, "the backstop leaves duration to the pipeline's ffprobe");
+    assert.equal(finalized.length, 1);
+    assert.equal(finalized[0].id, takeId);
+    assert.equal(finalized[0].status, "finalizing");
+
+    // a frozen page whose queue outlived the backstop: its next append 410s
+    const late = Buffer.from("late");
+    const res = await ingest.appendChunk(takeId, 6, late, sha256(late));
+    assert.deepEqual(res, { status: "gone", takeStatus: "finalizing", nextOffset: 6 });
+    assert.equal(fileSize(takeFile(f, takeId)), 6, "the saved bytes are the file's bytes");
+  });
+});
+
+test("creation initializes liveness: a never-heartbeated take is stale only past the full 30 minutes (exact boundary)", async () => {
+  await withIngest((f) => {
+    const clock = new FakeClock(FAKE_EPOCH);
+    const ingest = createIngest({ db: f.db, dataDir: f.dir, clock });
+    const created = ingest.createTake(f.person.id, "video");
+    assert.ok("take" in created);
+
+    clock.advance(30 * MIN);
+    assert.deepEqual(ingest.staleTakes(30).map((t) => t.id), [], "exactly 30 minutes is not yet silence > 30");
+    assert.equal(ingest.autoFinalizeStale(30), 0);
+
+    clock.advance(1);
+    assert.deepEqual(ingest.staleTakes(30).map((t) => t.id), [created.take.id]);
+    assert.equal(ingest.autoFinalizeStale(30), 1);
+    assert.equal(f.db.getTake(created.take.id)?.status, "finalizing");
+  });
+});
+
+test("successful appends refresh liveness — including idempotent acked retries", async () => {
+  await withIngest(async (f) => {
+    const clock = new FakeClock(FAKE_EPOCH);
+    const ingest = createIngest({ db: f.db, dataDir: f.dir, clock });
+    // X never appends (the control); Y appends at +20; Z appends at +10
+    // and retries the acked chunk at +30
+    const x = ingest.createTake(f.person.id, "video");
+    const y = ingest.createTake(f.person.id, "video");
+    const z = ingest.createTake(f.person.id, "video");
+    assert.ok("take" in x && "take" in y && "take" in z);
+
+    clock.advance(10 * MIN);
+    const zBody = Buffer.from("zz");
+    assert.equal((await ingest.appendChunk(z.take.id, 0, zBody, sha256(zBody))).status, "appended");
+    clock.advance(10 * MIN);
+    const yBody = Buffer.from("yy");
+    assert.equal((await ingest.appendChunk(y.take.id, 0, yBody, sha256(yBody))).status, "appended");
+    clock.advance(10 * MIN); // now +30
+    const retry = await ingest.appendChunk(z.take.id, 0, zBody, sha256(zBody));
+    assert.deepEqual(retry, { status: "appended", nextOffset: 2 }, "the acked retry is idempotent");
+    clock.advance(11 * MIN); // now +41
+
+    // X: 41 minutes of silence → stale. Y: 21 since its append (41 since
+    // creation — the append refreshed). Z: 11 since the retry (31 since
+    // its append — the retry refreshed; without it Z would be stale too).
+    assert.deepEqual(ingest.staleTakes(30).map((t) => t.id), [x.take.id]);
+    assert.equal(ingest.autoFinalizeStale(30), 1);
+    assert.equal(f.db.getTake(x.take.id)?.status, "finalizing");
+    assert.equal(f.db.getTake(y.take.id)?.status, "open");
+    assert.equal(f.db.getTake(z.take.id)?.status, "open");
+  });
+});
+
+test("autoFinalizeStale is idempotent: a second sweep finalizes nothing and fires no hooks", async () => {
+  await withIngest((f) => {
+    const finalized: Take[] = [];
+    const clock = new FakeClock(FAKE_EPOCH);
+    const ingest = createIngest({
+      db: f.db,
+      dataDir: f.dir,
+      clock,
+      onFinalize: (take) => finalized.push(take),
+    });
+    const first = ingest.createTake(f.person.id, "video");
+    const second = ingest.createTake(f.person.id, "voice");
+    assert.ok("take" in first && "take" in second);
+
+    clock.advance(31 * MIN);
+    assert.equal(ingest.autoFinalizeStale(30), 2);
+    assert.deepEqual(finalized.map((t) => t.id).sort(), [first.take.id, second.take.id].sort());
+    assert.equal(f.db.getTake(first.take.id)?.status, "finalizing");
+    assert.equal(f.db.getTake(second.take.id)?.status, "finalizing");
+
+    assert.equal(ingest.autoFinalizeStale(30), 0, "a finalized take is never re-finalized");
+    assert.equal(finalized.length, 2, "no second wave of hooks");
+  });
+});
+
+test("restart-safety: a take that went silent before a crash is backstopped after restart", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "videolegacy-restart-"));
+  const db = openDb(join(dir, "test.db"), "http://localhost:9999");
+  try {
+    const person = db.createPerson("Ada Lovelace");
+    const clock = new FakeClock(FAKE_EPOCH);
+    const before = createIngest({ db, dataDir: dir, clock });
+    const created = before.createTake(person.id, "video");
+    assert.ok("take" in created);
+    const body = Buffer.from("pre-crash");
+    await before.appendChunk(created.take.id, 0, body, sha256(body));
+    clock.advance(31 * MIN);
+    db.close(); // the process dies mid-take
+
+    // after restart: a fresh Db and ingest from disk — liveness survived
+    const reopened = openDb(join(dir, "test.db"), "http://localhost:9999");
+    try {
+      const after = createIngest({
+        db: reopened,
+        dataDir: dir,
+        clock: new FakeClock(FAKE_EPOCH + 31 * MIN), // the restarted clock reads now
+      });
+      assert.equal(after.autoFinalizeStale(30), 1);
+      assert.equal(reopened.getTake(created.take.id)?.status, "finalizing");
+      const thawed = Buffer.from("thawed");
+      const res = await after.appendChunk(created.take.id, body.length, thawed, sha256(thawed));
+      assert.deepEqual(res, { status: "gone", takeStatus: "finalizing", nextOffset: body.length });
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an empty take (created, zero chunks, silent) auto-finalizes too — uniform finalization; appends then 410 savedBytes 0", async () => {
+  await withIngest(async (f) => {
+    const clock = new FakeClock(FAKE_EPOCH);
+    const ingest = createIngest({ db: f.db, dataDir: f.dir, clock });
+    const created = ingest.createTake(f.person.id, "video");
+    assert.ok("take" in created);
+    const takeId = created.take.id;
+
+    clock.advance(31 * MIN);
+    assert.equal(ingest.autoFinalizeStale(30), 1);
+    assert.equal(f.db.getTake(takeId)?.status, "finalizing");
+    assert.equal(f.db.getTake(takeId)?.bytes, 0);
+    assert.ok(!existsSync(takeFile(f, takeId)), "no file was ever created");
+
+    const body = Buffer.from("too-late");
+    const res = await ingest.appendChunk(takeId, 0, body, sha256(body));
+    assert.deepEqual(res, { status: "gone", takeStatus: "finalizing", nextOffset: 0 });
+  });
+});
+
+test("finishTake stores duration and mime, flips open → finalizing (not saved), and fires onFinalize once", async () => {
+  await withIngest(async (f) => {
+    const finalized: Take[] = [];
+    const clock = new FakeClock(FAKE_EPOCH);
+    const ingest = createIngest({
+      db: f.db,
+      dataDir: f.dir,
+      clock,
+      onFinalize: (take) => finalized.push(take),
+    });
+    const created = ingest.createTake(f.person.id, "video");
+    assert.ok("take" in created);
+    const takeId = created.take.id;
+    const body = Buffer.from("finish-me");
+    await ingest.appendChunk(takeId, 0, body, sha256(body));
+
+    const result = ingest.finishTake(takeId, { durationMs: 240_000, mime: "video/webm;codecs=vp8,opus" });
+    assert.ok(result.status === "finalizing");
+    assert.equal(result.take.status, "finalizing", "the pipeline (Task 9) owns finalizing → saved");
+    assert.equal(result.take.duration, 240_000);
+    assert.equal(result.take.mime, "video/webm;codecs=vp8,opus");
+    assert.equal(finalized.length, 1);
+    assert.equal(finalized[0].id, takeId);
+    assert.equal(finalized[0].status, "finalizing");
+    assert.equal(takeLife(f, takeId)?.duration, 240_000);
+    assert.equal(takeRow(f, takeId)?.mime, "video/webm;codecs=vp8,opus");
+
+    // a finish retry on the now-finalizing take: gone-shaped, no double transition
+    const retry = ingest.finishTake(takeId, { durationMs: 999, mime: "video/mp4" });
+    assert.deepEqual(retry, { status: "gone", takeStatus: "finalizing", savedBytes: body.length });
+    assert.equal(finalized.length, 1, "no second hook");
+    assert.equal(takeLife(f, takeId)?.duration, 240_000, "the first finish's metadata stands");
+    assert.equal(takeRow(f, takeId)?.mime, "video/webm;codecs=vp8,opus");
+
+    // and appends are gone afterwards
+    const late = Buffer.from("late");
+    const res = await ingest.appendChunk(takeId, body.length, late, sha256(late));
+    assert.deepEqual(res, { status: "gone", takeStatus: "finalizing", nextOffset: body.length });
+  });
+});
+
+test("openTakeForPerson: the most recent open take, else null", async () => {
+  await withIngest((f) => {
+    assert.equal(f.ingest.openTakeForPerson(f.person.id), null, "no takes yet");
+
+    // deterministic timestamps: seeded rows, not racing createTake calls
+    seedTake(f, {
+      id: "opentake0000000a",
+      personId: f.person.id,
+      status: "open",
+      startedAt: "2026-12-10T10:00:00.000Z",
+      bytes: 11,
+      lastSeenAt: "2026-12-10T10:00:00.000Z",
+    });
+    seedTake(f, {
+      id: "opentake0000000b",
+      personId: f.person.id,
+      status: "open",
+      startedAt: "2026-12-10T11:00:00.000Z",
+      bytes: 22,
+      lastSeenAt: "2026-12-10T11:00:00.000Z",
+    });
+    const other = f.db.createPerson("Grace Hopper");
+    seedTake(f, {
+      id: "opentake0000000c",
+      personId: other.id,
+      status: "open",
+      startedAt: "2026-12-10T12:00:00.000Z",
+    });
+
+    const open = f.ingest.openTakeForPerson(f.person.id);
+    assert.ok(open !== null);
+    assert.equal(open.id, "opentake0000000b", "the most recent open take");
+    assert.equal(open.bytes, 22);
+    assert.equal(open.person_id, f.person.id, "another person's take never leaks");
+
+    setTakeStatus(f, "opentake0000000b", "finalizing");
+    assert.equal(f.ingest.openTakeForPerson(f.person.id)?.id, "opentake0000000a", "falls back to the next open take");
+
+    setTakeStatus(f, "opentake0000000a", "finalizing");
+    assert.equal(f.ingest.openTakeForPerson(f.person.id), null);
+
+    // and a created take surfaces too (it is the only open one left)
+    const created = f.ingest.createTake(f.person.id, "voice");
+    assert.ok("take" in created);
+    assert.equal(f.ingest.openTakeForPerson(f.person.id)?.id, created.take.id);
+  });
+});
+
+test("pre-migration rows are backfilled from started_at, not instantly stale (migration 4 is additive)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "videolegacy-mig4-"));
+  const db = openDb(join(dir, "test.db"), "http://localhost:9999");
+  try {
+    const person = db.createPerson("Ada Lovelace");
+    const inserted = db.insertTake({
+      id: "premigration00000",
+      personId: person.id,
+      kind: "video",
+      status: "open",
+      startedAt: todayIso(),
+      lastSeenAt: todayIso(),
+    });
+    db.close();
+
+    // rewind the schema to Task 3's shape, then reopen: migration 4 runs
+    // against rows that predate it (the honest old-db-on-disk simulation)
+    let raw = new Database(join(dir, "test.db"));
+    try {
+      raw.exec("ALTER TABLE takes DROP COLUMN last_seen_at");
+      raw.exec("ALTER TABLE takes DROP COLUMN duration");
+      raw.prepare("DELETE FROM migrations WHERE id = 4").run();
+    } finally {
+      raw.close();
+    }
+    const reopened = openDb(join(dir, "test.db"), "http://localhost:9999");
+    try {
+      // the backfill stamps liveness from started_at: a recently started
+      // pre-migration take is NOT instantly stale
+      const take = reopened.getTake(inserted.id);
+      assert.ok(take !== undefined);
+      assert.equal(take.last_seen_at, inserted.started_at, "backfilled from started_at");
+      assert.equal(take.duration, null, "no duration for an old row");
+      const ingest = createIngest({ db: reopened, dataDir: dir });
+      assert.deepEqual(ingest.staleTakes(30).map((t) => t.id), [], "a fresh pre-migration take is not stale");
+      assert.equal(ingest.openTakeForPerson(person.id)?.id, inserted.id);
+    } finally {
+      reopened.close();
+    }
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("PUT /api/takes/:id/heartbeat: 204 while open (a declared body is drained), 410 {status, savedBytes} once not, 404 unknown", async () => {
+  await withServer(async (f) => {
+    const takeId = await createTakeHttp(f);
+    const body = Buffer.from("beating");
+    await putChunk(f, takeId, 0, body);
+
+    const ok = await putHeartbeat(f, takeId);
+    assert.equal(ok.status, 204);
+    assert.equal(ok.body, "");
+    assert.equal(ok.cacheControl, "no-store");
+
+    // a heartbeat that carries a body is drained, not torn down
+    const withBody = await putHeartbeat(f, takeId, Buffer.from("stray body"));
+    assert.equal(withBody.status, 204);
+
+    // finish it (this task's own route), then the heartbeat is gone-shaped
+    const finished = await postFinish(f, takeId, { durationMs: 60_000, mime: "video/mp4" });
+    assert.equal(finished.status, 202);
+    const gone = await putHeartbeat(f, takeId);
+    assert.equal(gone.status, 410);
+    assert.deepEqual(gone.json(), { status: "finalizing", savedBytes: body.length });
+    assert.match(gone.contentType ?? "", /^application\/json/);
+    assert.equal(gone.cacheControl, "no-store");
+
+    const unknown = await putHeartbeat(f, "0000000000000000");
+    assert.equal(unknown.status, 404);
+    assert.ok(unknown.body.includes("ask Josh"));
+    assert.equal(unknown.cacheControl, "no-store");
+  });
+});
+
+test("POST /api/takes/:id/finish: 202 {status: finalizing}, metadata stored, later appends and finish retries 410; unknown 404", async () => {
+  await withServer(async (f) => {
+    const takeId = await createTakeHttp(f);
+    const body = Buffer.from("done-talking");
+    await putChunk(f, takeId, 0, body);
+
+    const finished = await postFinish(f, takeId, { durationMs: 240_000, mime: "video/mp4" });
+    assert.equal(finished.status, 202);
+    assert.match(finished.contentType ?? "", /^application\/json/);
+    assert.equal(finished.cacheControl, "no-store");
+    assert.deepEqual(finished.json(), { status: "finalizing" });
+
+    const row = takeRow(f, takeId);
+    assert.equal(row?.status, "finalizing", "the saved flip belongs to the pipeline (Task 9)");
+    assert.equal(row?.duration, 240_000);
+    assert.equal(row?.mime, "video/mp4");
+
+    const status = await getTakeStatusHttp(f, takeId);
+    assert.deepEqual(status.json(), { status: "finalizing" });
+
+    const late = Buffer.from("late");
+    const latePut = await putChunk(f, takeId, body.length, late);
+    assert.equal(latePut.status, 410);
+    assert.deepEqual(latePut.json(), { status: "finalizing", savedBytes: body.length });
+
+    const retry = await postFinish(f, takeId, { durationMs: 1, mime: "video/webm" });
+    assert.equal(retry.status, 410);
+    assert.deepEqual(retry.json(), { status: "finalizing", savedBytes: body.length });
+    assert.equal(takeRow(f, takeId)?.duration, 240_000, "no double transition");
+
+    const unknown = await postFinish(f, "0000000000000000", { durationMs: 1_000, mime: "video/mp4" });
+    assert.equal(unknown.status, 404);
+    assert.equal(unknown.cacheControl, "no-store");
+  });
+});
+
+test("a malformed finish body → 400 with the pinned plain-language copy; the take stays finishable", async () => {
+  await withServer(async (f) => {
+    const takeId = await createTakeHttp(f);
+    const badBodies: unknown[] = [
+      "not json at all",
+      {},
+      { durationMs: 0, mime: "video/mp4" }, // zero duration
+      { durationMs: -5, mime: "video/mp4" }, // negative
+      { durationMs: null, mime: "video/mp4" }, // not a number
+      { durationMs: "lots", mime: "video/mp4" }, // not a number
+      { durationMs: 240_000 }, // missing mime
+      { durationMs: 240_000, mime: "" }, // empty mime
+      { durationMs: 240_000, mime: 7 }, // not a string
+    ];
+    for (const body of badBodies) {
+      const res = await postFinish(f, takeId, body);
+      assert.equal(res.status, 400, `expected 400 for ${JSON.stringify(body)}`);
+      assert.equal(res.body, CANT_FINISH_BODY);
+      assert.equal(res.cacheControl, "no-store");
+      assert.match(res.contentType ?? "", /^text\/plain/);
+    }
+    assert.equal(takeRow(f, takeId)?.status, "open", "nothing transitioned");
+
+    // and the same take finishes normally afterwards
+    const ok = await postFinish(f, takeId, { durationMs: 60_000, mime: "video/mp4" });
+    assert.equal(ok.status, 202);
+  });
+});
+
+test("a backstopped take answers later appends 410 with {status: finalizing, savedBytes} — the frozen-tab contract", async () => {
+  await withServer(async (f) => {
+    const takeId = await createTakeHttp(f);
+    const body = Buffer.from("frozen-page");
+    await putChunk(f, takeId, 0, body);
+
+    // the take went silent 31 minutes ago (persisted liveness, backdated
+    // deterministically); the sweep — as index.ts runs it — finalizes it
+    withRaw(f, (raw) =>
+      raw.prepare("UPDATE takes SET last_seen_at = ? WHERE id = ?").run(
+        new Date(Date.now() - 31 * 60_000).toISOString(),
+        takeId,
+      ),
+    );
+    assert.equal(f.ingest.autoFinalizeStale(30), 1);
+
+    const thawed = Buffer.from("thawed");
+    const res = await putChunk(f, takeId, body.length, thawed);
+    assert.equal(res.status, 410);
+    assert.deepEqual(res.json(), { status: "finalizing", savedBytes: body.length });
   });
 });
 

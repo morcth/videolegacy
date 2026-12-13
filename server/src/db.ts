@@ -100,6 +100,19 @@ const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX idx_chunk_journal_take ON chunk_journal(take_id, id);
     `,
   },
+  {
+    id: 4,
+    name: "take_liveness_and_duration",
+    // Task 4, additive: liveness for the 30-minute finalize backstop
+    // (spec §6.3) and the finish call's duration. The backfill seeds
+    // pre-migration rows with their start time, so an old open take is
+    // stale only by its true age — never instantly by a NULL stamp.
+    sql: `
+      ALTER TABLE takes ADD COLUMN last_seen_at TEXT;
+      ALTER TABLE takes ADD COLUMN duration INTEGER;
+      UPDATE takes SET last_seen_at = started_at WHERE last_seen_at IS NULL;
+    `,
+  },
 ];
 
 interface TokenRow {
@@ -111,7 +124,7 @@ interface TokenRow {
 }
 
 /**
- * One take row. Statuses flow `open → finalizing → saved` as Tasks 3–4
+ * One take row. Statuses flow `open → finalizing → saved` as Tasks 3–9
  * land (plus their failure variants); a take is "confirmed" — and so
  * visible in a person's history — only once `status = 'saved'` AND a
  * Drive watch link exists.
@@ -125,6 +138,14 @@ export interface TakeRow {
   bytes: number;
   mime: string | null;
   watch_url: string | null;
+  /**
+   * Liveness: the last creation/heartbeat/append, always stamped by the
+   * ingest layer's clock (never a SQL default) so staleness is
+   * deterministic. Backfilled from `started_at` for pre-migration rows.
+   */
+  last_seen_at: string;
+  /** Take length in ms from the finish call; null until known. */
+  duration: number | null;
 }
 
 interface Statements {
@@ -139,6 +160,10 @@ interface Statements {
   listTakesForPerson: Database.Statement;
   insertTake: Database.Statement;
   getTake: Database.Statement;
+  listOpenTakes: Database.Statement;
+  getOpenTakeForPerson: Database.Statement;
+  touchTake: Database.Statement;
+  finalizeTake: Database.Statement;
   insertJournal: Database.Statement;
   pruneJournal: Database.Statement;
   hasJournaledChunk: Database.Statement;
@@ -208,17 +233,36 @@ export class Db {
         "SELECT 1 FROM tokens WHERE slug = ? AND active = 1 LIMIT 1",
       ),
       listTakesForPerson: this.db.prepare(`
-        SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url
+        SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url, last_seen_at, duration
         FROM takes
         WHERE person_id = ? AND status = 'saved' AND watch_url IS NOT NULL
         ORDER BY started_at DESC
       `),
       insertTake: this.db.prepare(
-        `INSERT INTO takes (id, person_id, kind, status, started_at, bytes, mime, watch_url)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO takes (id, person_id, kind, status, started_at, bytes, mime, watch_url, last_seen_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ),
       getTake: this.db.prepare(
-        "SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url FROM takes WHERE id = ?",
+        "SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url, last_seen_at, duration FROM takes WHERE id = ?",
+      ),
+      listOpenTakes: this.db.prepare(`
+        SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url, last_seen_at, duration
+        FROM takes
+        WHERE status = 'open'
+        ORDER BY started_at
+      `),
+      getOpenTakeForPerson: this.db.prepare(`
+        SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url, last_seen_at, duration
+        FROM takes
+        WHERE person_id = ? AND status = 'open'
+        ORDER BY started_at DESC
+        LIMIT 1
+      `),
+      touchTake: this.db.prepare(
+        "UPDATE takes SET last_seen_at = ? WHERE id = ? AND status = 'open'",
+      ),
+      finalizeTake: this.db.prepare(
+        "UPDATE takes SET status = 'finalizing', duration = ?, mime = ? WHERE id = ? AND status = 'open'",
       ),
       insertJournal: this.db.prepare(
         `INSERT INTO chunk_journal (take_id, "offset", length, sha256) VALUES (?, ?, ?, ?)`,
@@ -369,6 +413,7 @@ export class Db {
     kind: string;
     status: string;
     startedAt: string;
+    lastSeenAt: string;
     bytes?: number;
     mime?: string | null;
     watchUrl?: string | null;
@@ -382,10 +427,62 @@ export class Db {
       take.bytes ?? 0,
       take.mime ?? null,
       take.watchUrl ?? null,
+      take.lastSeenAt,
     );
     const stored = this.getTake(take.id);
     if (stored === undefined) {
       throw new Error(`insertTake: take ${take.id} vanished after insert`);
+    }
+    return stored;
+  }
+
+  /**
+   * Refresh an open take's liveness. The timestamp always comes from the
+   * ingest layer's clock, never from SQL — so fake-clock tests stay
+   * deterministic. A no-op when the take is no longer open (the sweep
+   * finalized it in the window between the caller's read and this write).
+   */
+  touchTake(takeId: string, lastSeenAt: string): void {
+    this.stmt.touchTake.run(lastSeenAt, takeId);
+  }
+
+  /**
+   * The open takes, oldest first — the backstop sweep's candidates. The
+   * staleness rule itself belongs to the ingest layer: it owns the clock.
+   */
+  listOpenTakes(): TakeRow[] {
+    return this.stmt.listOpenTakes.all() as TakeRow[];
+  }
+
+  /**
+   * The person's most recent open take (the /api/person reload banner,
+   * Task 6) — takes alone, never another person's.
+   */
+  getOpenTakeForPerson(personId: number): TakeRow | undefined {
+    return this.stmt.getOpenTakeForPerson.get(personId) as TakeRow | undefined;
+  }
+
+  /**
+   * The one transition both finish paths share — a client finish
+   * (Task 4's route) and the silence backstop — flipped atomically: the
+   * guard makes "only an open take finalizes" a single statement, so
+   * concurrent finishers cannot double-transition. `duration`/`mime` are
+   * the finish call's metadata, or null when the backstop finalized a
+   * take whose client never finished (the pipeline ffprobes the file for
+   * both). Returns the updated row, or undefined when the take was not
+   * open — the caller distinguishes unknown from already-final.
+   */
+  finalizeTake(
+    takeId: string,
+    meta: { duration: number | null; mime: string | null },
+  ): TakeRow | undefined {
+    const info = this.stmt.finalizeTake.run(meta.duration, meta.mime, takeId);
+    if (info.changes === 0) {
+      return undefined;
+    }
+    const stored = this.getTake(takeId);
+    if (stored === undefined) {
+      throw new Error(`finalizeTake: take ${takeId} vanished after update`);
     }
     return stored;
   }

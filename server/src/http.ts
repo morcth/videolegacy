@@ -21,7 +21,7 @@ export interface TakeSummary {
   date: string;
   /** Generated from the take's kind (spec §6.2: the label column). */
   label: string;
-  /** Take length; 0 until Task 4 stores finish duration. */
+  /** Take length, from the finish call's durationMs; 0 when unknown. */
   minutes: number;
   watchUrl: string;
 }
@@ -36,6 +36,11 @@ export interface HttpDeps {
 export interface Servers {
   publicServer: Server;
   adminServer: Server;
+  /**
+   * The ingest instance the routes share — returned so index.ts can run
+   * the finalize-backstop sweep through it (at boot and every 60 s).
+   */
+  ingest: Ingest;
 }
 
 /**
@@ -62,6 +67,8 @@ const INTEGRITY_BODY = "That didn't send quite right — please try again.";
 const DAILY_LIMIT_BODY = "You've recorded a lot today — please continue tomorrow.";
 /** A create-take request that could not be honored (bad kind, unparseable). */
 const CANT_START_BODY = "We couldn't start the recording — please reload the page and try again.";
+/** A finish request whose body is not {durationMs, mime} shaped. */
+const CANT_FINISH_BODY = "We couldn't finish saving that recording — please try again.";
 
 /** The page served when a /r/ token does not resolve — for any reason: no state is revealed. */
 const MISTYPED_PAGE = `<!doctype html>
@@ -114,7 +121,7 @@ export function createHttpServer(deps: HttpDeps): Servers {
       serveTokenPage(deps, res, params.token);
     })
     .add("GET", "/api/person", (req, res) => {
-      servePersonApi(deps, req, res);
+      servePersonApi(deps, ingest, req, res);
     })
     .add("POST", "/api/takes", (req, res) => serveCreateTake(deps, ingest, req, res))
     .add("GET", "/api/takes/:id", (req, res, params) => {
@@ -122,6 +129,12 @@ export function createHttpServer(deps: HttpDeps): Servers {
     })
     .add("PUT", "/api/takes/:id/chunk", (req, res, params) =>
       serveAppendChunk(deps, ingest, req, res, params.id),
+    )
+    .add("PUT", "/api/takes/:id/heartbeat", (req, res, params) =>
+      serveHeartbeat(ingest, req, res, params.id),
+    )
+    .add("POST", "/api/takes/:id/finish", (req, res, params) =>
+      serveFinish(deps, ingest, req, res, params.id),
     );
 
   const publicServer = createServer((req, res) => {
@@ -133,7 +146,7 @@ export function createHttpServer(deps: HttpDeps): Servers {
     plainNotFound(res);
   });
 
-  return { publicServer, adminServer };
+  return { publicServer, adminServer, ingest };
 }
 
 async function handlePublicRequest(
@@ -250,8 +263,13 @@ function serveTokenPage(deps: HttpDeps, res: ServerResponse, token: string): voi
   res.end(MISTYPED_PAGE);
 }
 
-/** `GET /api/person?token=<slug-tail>` → the name and saved-take history, or a plain 404. */
-function servePersonApi(deps: HttpDeps, req: IncomingMessage, res: ServerResponse): void {
+/** `GET /api/person?token=<slug-tail>` → the name, saved-take history, and open-take banner state — or a plain 404. */
+function servePersonApi(
+  deps: HttpDeps,
+  ingest: Ingest,
+  req: IncomingMessage,
+  res: ServerResponse,
+): void {
   const url = new URL(req.url ?? "/", "http://videolegacy.local");
   const token = url.searchParams.get("token");
   const resolved = token === null ? null : deps.db.lookupToken(token);
@@ -260,11 +278,17 @@ function servePersonApi(deps: HttpDeps, req: IncomingMessage, res: ServerRespons
     return;
   }
   const history = deps.db.listTakesForPerson(resolved.person.id).map(toTakeSummary);
+  // the reload banner's take (Task 6): the person's most recent open take
+  const open = ingest.openTakeForPerson(resolved.person.id);
+  const openTake =
+    open === null
+      ? null
+      : { id: open.id, kind: open.kind, startedAt: open.started_at, bytes: open.bytes };
   res.writeHead(200, {
     "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store",
   });
-  res.end(JSON.stringify({ name: resolved.person.name, history }));
+  res.end(JSON.stringify({ name: resolved.person.name, history, openTake }));
 }
 
 function toTakeSummary(row: TakeRow): TakeSummary {
@@ -272,10 +296,10 @@ function toTakeSummary(row: TakeRow): TakeSummary {
     id: row.id,
     date: row.started_at,
     label: KIND_LABELS[row.kind] ?? row.kind,
-    // Duration lands with Task 4's finish metadata (durationMs); until the
-    // column exists there is no honest number to report — and no writer
-    // can create a saved take before Task 3 anyway.
-    minutes: 0,
+    // Math.round so 90 s reads as "2 min"; rows with no duration —
+    // pre-duration seeds, backstopped takes awaiting the pipeline's
+    // ffprobe — read 0 rather than a lie.
+    minutes: row.duration === null ? 0 : Math.round(row.duration / 60_000),
     // the query guarantees watch_url IS NOT NULL; "" is unreachable
     watchUrl: row.watch_url ?? "",
   };
@@ -420,6 +444,96 @@ function serveTakeStatus(ingest: Ingest, res: ServerResponse, takeId: string): v
     return;
   }
   jsonReply(res, 200, status);
+}
+
+/**
+ * `PUT /api/takes/:id/heartbeat` — the recorder's 15 s liveness ping;
+ * it is what keeps the 30-minute finalize backstop (spec §6.3) from
+ * ending a live take. The take id is the credential (the chunk route's
+ * bearer model — no token is presented or checked). No body is
+ * expected; one that arrives anyway is drained, bounded, so the
+ * connection stays reusable. open → 204 (nothing to say); not open →
+ * 410 with the chunk route's final-state shape; unknown → the same
+ * plain 404 as every unknown take.
+ */
+async function serveHeartbeat(
+  ingest: Ingest,
+  req: IncomingMessage,
+  res: ServerResponse,
+  takeId: string,
+): Promise<void> {
+  await drainRequestBody(req);
+  const result = ingest.heartbeat(takeId);
+  switch (result.status) {
+    case "unknown":
+      plainNotFound(res, true);
+      return;
+    case "ok":
+      res.writeHead(204, { "cache-control": "no-store" });
+      res.end();
+      return;
+    case "gone":
+      jsonReply(res, 410, { status: result.takeStatus, savedBytes: result.savedBytes });
+      return;
+  }
+}
+
+/**
+ * `POST /api/takes/:id/finish` JSON `{durationMs, mime}` → 202: the take
+ * flips to finalizing and the pipeline hook fires (Task 9 wires the real
+ * one). The take id is the credential, as on every ingest route. The
+ * body is read capped (I5) before anything else, so every early reply —
+ * 400 for a malformed body (durationMs not a positive finite number,
+ * mime not a non-empty string), 410 for a take that is not open, 404
+ * for an unknown take — goes out on a drained connection.
+ */
+async function serveFinish(
+  deps: HttpDeps,
+  ingest: Ingest,
+  req: IncomingMessage,
+  res: ServerResponse,
+  takeId: string,
+): Promise<void> {
+  const read = await readBodyCapped(req, deps.cfg.limits.maxBodyBytes, () => {
+    plainReply(res, 413, BODY_TOO_LARGE);
+  });
+  if (!read.ok) {
+    if (read.reason === "read-failed" && !res.headersSent) {
+      plainReply(res, 400, CANT_FINISH_BODY);
+    }
+    return;
+  }
+  let payload: unknown;
+  try {
+    payload = JSON.parse(read.body.toString("utf8"));
+  } catch {
+    plainReply(res, 400, CANT_FINISH_BODY);
+    return;
+  }
+  const durationMs = isRecord(payload) ? payload.durationMs : undefined;
+  const mime = isRecord(payload) ? payload.mime : undefined;
+  if (
+    typeof durationMs !== "number" ||
+    !Number.isFinite(durationMs) ||
+    durationMs <= 0 ||
+    typeof mime !== "string" ||
+    mime === ""
+  ) {
+    plainReply(res, 400, CANT_FINISH_BODY);
+    return;
+  }
+  const result = ingest.finishTake(takeId, { durationMs, mime });
+  switch (result.status) {
+    case "unknown":
+      plainNotFound(res, true);
+      return;
+    case "finalizing":
+      jsonReply(res, 202, { status: "finalizing" });
+      return;
+    case "gone":
+      jsonReply(res, 410, { status: result.takeStatus, savedBytes: result.savedBytes });
+      return;
+  }
 }
 
 /** Read a request body up to `cap` bytes, then discard the rest (I5, bounded memory). */

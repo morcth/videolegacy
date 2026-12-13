@@ -120,12 +120,14 @@ interface SeedTake {
   status?: string;
   startedAt: string;
   watchUrl?: string | null;
+  /** Take length in ms (Task 4's duration column); undefined leaves NULL. */
+  duration?: number;
 }
 
 /**
- * Tasks 3–4 write takes through the ingest API; until they exist, rows go
- * in via raw SQL against the same file (the db.test.ts idiom for pinning
- * internal state).
+ * Tasks 3–4 write takes through the ingest API; where a test needs a row
+ * the API cannot produce yet, it goes in via raw SQL against the same
+ * file (the db.test.ts idiom for pinning internal state).
  */
 function seedTake(dir: string, take: SeedTake): void {
   const raw = new Database(join(dir, "test.db"));
@@ -143,6 +145,19 @@ function seedTake(dir: string, take: SeedTake): void {
         take.startedAt,
         take.watchUrl ?? null,
       );
+    if (take.duration !== undefined) {
+      raw.prepare("UPDATE takes SET duration = ? WHERE id = ?").run(take.duration, take.id);
+    }
+  } finally {
+    raw.close();
+  }
+}
+
+/** Flip a seeded take's status (the ingest API owns the real transitions). */
+function setTakeStatus(dir: string, takeId: string, status: string): void {
+  const raw = new Database(join(dir, "test.db"));
+  try {
+    raw.prepare("UPDATE takes SET status = ? WHERE id = ?").run(status, takeId);
   } finally {
     raw.close();
   }
@@ -197,6 +212,7 @@ test("the person API returns the name and the saved-take history, newest first",
       status: "saved",
       startedAt: "2026-12-01T10:00:00.000Z",
       watchUrl: "https://drive.example/older",
+      duration: 240_000, // 4 minutes
     });
     seedTake(f.dir, {
       id: "newest",
@@ -205,8 +221,17 @@ test("the person API returns the name and the saved-take history, newest first",
       status: "saved",
       startedAt: "2026-12-12T10:00:00.000Z",
       watchUrl: "https://drive.example/newest",
+      duration: 90_000, // Math.round(1.5) → 2 minutes
     });
-    // unsaved (newest of all) — excluded: history shows confirmed takes only
+    // saved with no duration — minutes reads 0 (pre-duration / auto-finalized rows)
+    seedTake(f.dir, {
+      id: "no-duration",
+      personId: f.person.id,
+      status: "saved",
+      startedAt: "2026-12-10T10:00:00.000Z",
+      watchUrl: "https://drive.example/no-duration",
+    });
+    // unsaved (newest of all) — excluded from history, but the reload banner's openTake
     seedTake(f.dir, {
       id: "still-open",
       personId: f.person.id,
@@ -235,24 +260,38 @@ test("the person API returns the name and the saved-take history, newest first",
     assert.equal(res.status, 200);
     assert.match(res.contentType ?? "", /^application\/json/);
     assert.equal(res.cacheControl, "no-store");
-    const data = JSON.parse(res.body) as { name: string; history: unknown[] };
+    const data = JSON.parse(res.body) as { name: string; history: unknown[]; openTake: unknown };
     assert.equal(data.name, "Ada Lovelace");
     assert.deepEqual(data.history, [
       {
         id: "newest",
         date: "2026-12-12T10:00:00.000Z",
         label: "Voice",
-        minutes: 0,
+        minutes: 2,
         watchUrl: "https://drive.example/newest",
+      },
+      {
+        id: "no-duration",
+        date: "2026-12-10T10:00:00.000Z",
+        label: "Video",
+        minutes: 0,
+        watchUrl: "https://drive.example/no-duration",
       },
       {
         id: "older",
         date: "2026-12-01T10:00:00.000Z",
         label: "Video",
-        minutes: 0,
+        minutes: 4,
         watchUrl: "https://drive.example/older",
       },
     ]);
+    // the reload banner's take (Task 6): the person's most recent open take
+    assert.deepEqual(data.openTake, {
+      id: "still-open",
+      kind: "video",
+      startedAt: "2026-12-13T10:00:00.000Z",
+      bytes: 0,
+    });
   });
 });
 
@@ -260,7 +299,55 @@ test("the person API returns an empty history for a person with no takes", async
   await withServer(async (f) => {
     const res = await get(`${f.publicUrl}/api/person?token=${f.token}`);
     assert.equal(res.status, 200);
-    assert.deepEqual(JSON.parse(res.body), { name: "Ada Lovelace", history: [] });
+    assert.deepEqual(JSON.parse(res.body), { name: "Ada Lovelace", history: [], openTake: null });
+  });
+});
+
+test("the person API's openTake is the person's most recent open take, and clears once finalized", async () => {
+  await withServer(async (f) => {
+    seedTake(f.dir, {
+      id: "open-older",
+      personId: f.person.id,
+      status: "open",
+      startedAt: "2026-12-10T10:00:00.000Z",
+    });
+    seedTake(f.dir, {
+      id: "open-newest",
+      personId: f.person.id,
+      status: "open",
+      startedAt: "2026-12-10T11:00:00.000Z",
+    });
+    const other = f.db.createPerson("Grace Hopper");
+    seedTake(f.dir, {
+      id: "open-other",
+      personId: other.id,
+      status: "open",
+      startedAt: "2026-12-10T12:00:00.000Z",
+    });
+
+    const first = await get(`${f.publicUrl}/api/person?token=${f.token}`);
+    assert.equal(first.status, 200);
+    assert.deepEqual(JSON.parse(first.body).openTake, {
+      id: "open-newest",
+      kind: "video",
+      startedAt: "2026-12-10T11:00:00.000Z",
+      bytes: 0,
+    });
+
+    // the newest finalized (the backstop ran): the banner falls back to the
+    // person's next open take — never another person's
+    setTakeStatus(f.dir, "open-newest", "finalizing");
+    const second = await get(`${f.publicUrl}/api/person?token=${f.token}`);
+    assert.deepEqual(JSON.parse(second.body).openTake, {
+      id: "open-older",
+      kind: "video",
+      startedAt: "2026-12-10T10:00:00.000Z",
+      bytes: 0,
+    });
+
+    setTakeStatus(f.dir, "open-older", "finalizing");
+    const third = await get(`${f.publicUrl}/api/person?token=${f.token}`);
+    assert.deepEqual(JSON.parse(third.body).openTake, null);
   });
 });
 

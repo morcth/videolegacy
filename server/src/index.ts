@@ -12,7 +12,14 @@ const cfg = loadConfig(process.env);
 mkdirSync(cfg.dataDir, { recursive: true });
 
 const db = openDb(cfg.dbPath, cfg.baseUrl);
-const { publicServer, adminServer } = createHttpServer({ db, cfg, dataDir: cfg.dataDir });
+const { publicServer, adminServer, ingest } = createHttpServer({ db, cfg, dataDir: cfg.dataDir });
+
+// The finalize backstop (spec §6.3): 30 minutes of silence ends only
+// takes whose owners are truly gone. last_seen_at is persisted in
+// SQLite, so the boot sweep backstops a take that went silent before a
+// crash; the interval re-runs it every 60 s for everything else.
+ingest.autoFinalizeStale(cfg.limits.backstopMinutes);
+setInterval(() => ingest.autoFinalizeStale(cfg.limits.backstopMinutes), 60_000);
 
 try {
   await bind(publicServer, cfg.port);

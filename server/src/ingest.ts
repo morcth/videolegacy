@@ -2,6 +2,7 @@ import { mkdirSync, statSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { join } from "node:path";
 import { generateTakeId } from "./tokens.js";
+import { realClock, type Clock } from "./timers.js";
 import type { Db, TakeRow } from "./db.js";
 
 /** A take as the ingest protocol sees it: one row plus the append-only file it grows. */
@@ -31,6 +32,30 @@ export type AppendResult =
 
 export type TakeStatusResult = { status: string; watchUrl?: string } | null;
 
+/**
+ * `heartbeat`'s protocol outcomes, mapped by the route to 204 / 410 / 404:
+ *  - `ok` — the take is open and its liveness was refreshed;
+ *  - `gone` — the take is no longer open; `savedBytes` is the byte count
+ *    that was saved, `takeStatus` the row's final status;
+ *  - `unknown` — no such take.
+ */
+export type HeartbeatResult =
+  | { status: "ok" }
+  | { status: "gone"; takeStatus: string; savedBytes: number }
+  | { status: "unknown" };
+
+/**
+ * `finishTake`'s protocol outcomes, mapped by the route to 202 / 410 / 404:
+ *  - `finalizing` — the open → finalizing transition happened; the
+ *    pipeline (Task 9) owns finalizing → saved;
+ *  - `gone` — the take is not open (already finished or backstopped);
+ *  - `unknown` — no such take.
+ */
+export type FinishResult =
+  | { status: "finalizing"; take: Take }
+  | { status: "gone"; takeStatus: string; savedBytes: number }
+  | { status: "unknown" };
+
 /** Spec §6.1 Global Constraints: 20 takes per person per UTC day. */
 export const DAILY_TAKE_LIMIT = 20;
 /**
@@ -46,6 +71,11 @@ export interface Ingest {
   createTake(personId: number, kind: "video" | "voice"): CreateTakeResult;
   appendChunk(takeId: string, offset: number, body: Buffer, sha256: string): Promise<AppendResult>;
   getTakeStatus(takeId: string): TakeStatusResult;
+  heartbeat(takeId: string): HeartbeatResult;
+  finishTake(takeId: string, meta: { durationMs: number; mime: string }): FinishResult;
+  staleTakes(minutes: number): Take[];
+  autoFinalizeStale(minutes: number): number;
+  openTakeForPerson(personId: number): Take | null;
 }
 
 export interface IngestDeps {
@@ -58,6 +88,18 @@ export interface IngestDeps {
    * exists so tests can observe the I2 write/fsync/journal ordering.
    */
   files?: IngestFileOps;
+  /**
+   * The clock liveness flows through: `last_seen_at` stamps and the
+   * staleness comparison. Defaults to `realClock`; tests pass a fake so
+   * time-based behavior is deterministic.
+   */
+  clock?: Clock;
+  /**
+   * Invoked once per take as it flips open → finalizing — from a client
+   * finish or the silence backstop. Task 9 wires the pipeline here; the
+   * default is a no-op.
+   */
+  onFinalize?: (take: Take) => void;
 }
 
 /** The open-with-append handle the append path writes through. */
@@ -77,7 +119,13 @@ const defaultFileOps: IngestFileOps = {
 
 /** The take lifecycle's core: creation, the append journal, status reads. */
 export function createIngest(deps: IngestDeps): Ingest {
-  return new IngestStore(deps.db, deps.dataDir, deps.files ?? defaultFileOps);
+  return new IngestStore(
+    deps.db,
+    deps.dataDir,
+    deps.files ?? defaultFileOps,
+    deps.clock ?? realClock,
+    deps.onFinalize ?? (() => {}),
+  );
 }
 
 class IngestStore implements Ingest {
@@ -90,6 +138,8 @@ class IngestStore implements Ingest {
     private readonly db: Db,
     dataDir: string,
     private readonly files: IngestFileOps,
+    private readonly clock: Clock,
+    private readonly onFinalize: (take: Take) => void,
   ) {
     this.takesDir = join(dataDir, "takes");
   }
@@ -105,6 +155,9 @@ class IngestStore implements Ingest {
       kind,
       status: "open",
       startedAt: new Date().toISOString(),
+      // creation initializes liveness: a take that is never heartbeated
+      // goes stale 30 minutes after it started, not after it was created
+      lastSeenAt: this.clockIso(),
     });
     return { take, nextOffset: 0 };
   }
@@ -123,6 +176,70 @@ class IngestStore implements Ingest {
       status.watchUrl = take.watch_url;
     }
     return status;
+  }
+
+  heartbeat(takeId: string): HeartbeatResult {
+    const take = this.db.getTake(takeId);
+    if (take === undefined) {
+      return { status: "unknown" };
+    }
+    if (take.status !== "open") {
+      return { status: "gone", takeStatus: take.status, savedBytes: take.bytes };
+    }
+    this.db.touchTake(takeId, this.clockIso());
+    return { status: "ok" };
+  }
+
+  finishTake(takeId: string, meta: { durationMs: number; mime: string }): FinishResult {
+    // The guarded UPDATE is the whole open-check: only an open take
+    // flips, so a finish racing the backstop cannot double-transition.
+    const take = this.db.finalizeTake(takeId, { duration: meta.durationMs, mime: meta.mime });
+    if (take === undefined) {
+      const row = this.db.getTake(takeId);
+      if (row === undefined) {
+        return { status: "unknown" };
+      }
+      return { status: "gone", takeStatus: row.status, savedBytes: row.bytes };
+    }
+    this.onFinalize(take);
+    return { status: "finalizing", take };
+  }
+
+  /**
+   * Open takes whose owners are truly gone: silence longer than `minutes`
+   * (spec §6.3 — the window is deliberately long, because a 10-minute
+   * silence is an Android screen lock or a network drop whose queue
+   * hasn't hit its cap, and both of those must be allowed to continue).
+   * `last_seen_at` is persisted in SQLite, so this reads true across a
+   * restart. A NULL stamp (a raw-seeded row) parses to NaN and never
+   * compares stale — fail-safe against finalizing anything unknown.
+   */
+  staleTakes(minutes: number): Take[] {
+    const now = this.clock.now();
+    return this.db.listOpenTakes().filter(
+      (take) => now - Date.parse(take.last_seen_at) > minutes * 60_000,
+    );
+  }
+
+  /**
+   * The backstop sweep, as index.ts runs it (boot + every 60 s): flip
+   * each stale open take to finalizing and fire the pipeline hook once
+   * per take. Idempotent — a second sweep finds no open stale takes.
+   */
+  autoFinalizeStale(minutes: number): number {
+    let finalized = 0;
+    for (const take of this.staleTakes(minutes)) {
+      const row = this.db.finalizeTake(take.id, { duration: null, mime: null });
+      if (row !== undefined) {
+        this.onFinalize(row);
+        finalized++;
+      }
+    }
+    return finalized;
+  }
+
+  openTakeForPerson(personId: number): Take | null {
+    return this.db.getOpenTakeForPerson(personId) ?? null;
   }
 
   /**
@@ -161,8 +278,12 @@ class IngestStore implements Ingest {
     }
     // Idempotent retry of an acked chunk: no write, no journal, no charge
     // against the daily byte budget — checked before the cap so a retry
-    // under an exhausted budget still acks.
+    // under an exhausted budget still acks. An acked retry is a successful
+    // append (the client is alive and resending), so it refreshes
+    // liveness like any other — the §6.3 rule, stated in full at the
+    // commit site below.
     if (this.db.hasJournaledChunk(takeId, offset, body.length, sha256)) {
+      this.db.touchTake(takeId, this.clockIso());
       return { status: "appended", nextOffset: offset + body.length };
     }
     const size = this.currentSize(takeId);
@@ -201,6 +322,12 @@ class IngestStore implements Ingest {
       day: utcDay(),
       limit: DAILY_BYTES_LIMIT,
     });
+    // Liveness rule (spec §6.3): last_seen_at refreshes on take creation,
+    // heartbeats, and successful appends — including idempotent acked
+    // retries — but deliberately NOT on resync/limited/gone: those
+    // clients immediately follow with appends or heartbeats of their
+    // own, and the 30-minute window is deliberately generous.
+    this.db.touchTake(takeId, this.clockIso());
     return { status: "appended", nextOffset: offset + body.length };
   }
 
@@ -212,6 +339,11 @@ class IngestStore implements Ingest {
    */
   private currentSize(takeId: string): number {
     return statSync(this.takePath(takeId), { throwIfNoEntry: false })?.size ?? 0;
+  }
+
+  /** The ingest clock's now, as the ISO string last_seen_at stores. */
+  private clockIso(): string {
+    return new Date(this.clock.now()).toISOString();
   }
 
   private takePath(takeId: string): string {
