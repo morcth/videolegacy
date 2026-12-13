@@ -60,7 +60,7 @@ export const MIME_LADDERS = {
     "video/mp4",
     "video/webm;codecs=vp8,opus",
   ],
-  voice: ['audio/mp4;codecs=mp4a.40.2"', "audio/webm;codecs=opus"],
+  voice: ["audio/mp4;codecs=mp4a.40.2", "audio/webm;codecs=opus"],
 };
 
 const VIDEO_BITRATE = 1_500_000;
@@ -336,6 +336,103 @@ export function statusPollDelayMs(attempt) {
 }
 
 /**
+ * The Watch-button status poll, extracted from the page layer so its
+ * pause/resume discipline is testable (fetch, visibility, and delay are
+ * injected; no DOM). One chain of attempts at a time: after each attempt
+ * it re-arms ONLY while visible — a poll completing in a hidden tab does
+ * not re-arm (a hidden tab never polls); `resume()` re-arms when the tab
+ * comes back, and refuses to double-chain while an attempt is in flight.
+ *
+ * @param {{fetchStatus: (id: string) => Promise<{status: string, watchUrl?: string} | null>,
+ *   visibilityState?: () => string, delayMs?: (attempt: number) => number,
+ *   maxAttempts?: number}} opts
+ * @returns {{start: (id: string, onSaved: (watchUrl: string) => void) => void,
+ *   stop: () => void, pause: () => void, resume: () => void}}
+ */
+export function createStatusPoller(opts) {
+  const fetchStatus = opts.fetchStatus;
+  const visibilityState = opts.visibilityState ?? (() => "visible");
+  const delayMs = opts.delayMs ?? statusPollDelayMs;
+  const maxAttempts = opts.maxAttempts ?? MAX_POLL_ATTEMPTS;
+  let running = false;
+  let timer = null;
+  let inFlight = false;
+  let attempt = 0;
+  let takeId = null;
+  /** @type {(watchUrl: string) => void} */
+  let onSaved = () => {};
+
+  function schedule(ms) {
+    timer = setTimeout(() => {
+      timer = null;
+      void tick();
+    }, ms);
+  }
+
+  async function tick() {
+    if (!running || inFlight) return; // one chain only
+    attempt += 1;
+    if (attempt > maxAttempts) {
+      running = false;
+      return;
+    }
+    inFlight = true;
+    let answer = null;
+    try {
+      answer = await fetchStatus(takeId);
+    } catch {
+      answer = null; // network/404 — retried, never fatal
+    }
+    inFlight = false;
+    if (!running) return; // stop() won the race; the answer is discarded
+    if (answer !== null && answer.status === "saved" && typeof answer.watchUrl === "string" && answer.watchUrl !== "") {
+      onSaved(answer.watchUrl);
+      running = false;
+      return;
+    }
+    if (visibilityState() === "visible") {
+      schedule(delayMs(attempt));
+    }
+    // hidden: deliberately no re-arm — the page's visible handler calls
+    // resume() when the tab comes back.
+  }
+
+  function stop() {
+    running = false;
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  }
+
+  function start(id, saved) {
+    stop();
+    takeId = id;
+    onSaved = saved;
+    attempt = 0;
+    running = true;
+    schedule(delayMs(1));
+  }
+
+  /** Hide: cancel the armed next attempt (an in-flight one self-checks). */
+  function pause() {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  }
+
+  /** Show: re-arm unless an attempt is already in flight (it re-arms itself). */
+  function resume() {
+    if (running && timer === null && !inFlight) {
+      schedule(delayMs(Math.max(1, attempt)));
+    }
+  }
+
+  return { start, stop, pause, resume };
+}
+
+/**
  * The queue's `post` boundary (Task 5's carry-forward: this wrapper owns
  * timeout + abort). PUTs the batch as raw bytes with the `x-sha256`
  * header, maps the response onto the queue's PostResult — 200/409's
@@ -464,14 +561,6 @@ export function createRecorderPage(deps = {}) {
   let audioCtx = null;
   let rafId = 0;
 
-  // Status-poll state.
-  let pollRunning = false;
-  let pollTimer = null;
-  let pollAttempt = 0;
-  let pollTakeId = null;
-  /** @type {HTMLElement | null} */
-  let pollAnchor = null;
-
   /** The runtime mime probe — bound to the page's MediaRecorder. */
   function probe(mimeToCheck) {
     if (MediaRecorderCtor === null || typeof MediaRecorderCtor.isTypeSupported !== "function") {
@@ -535,6 +624,22 @@ export function createRecorderPage(deps = {}) {
     }
   }
 
+  /**
+   * The Watch-button poll — the page seam of createStatusPoller: real
+   * fetches (tolerated), the document's visibility, spec cadence + cap.
+   */
+  const poller = createStatusPoller({
+    fetchStatus: async (id) => {
+      try {
+        const res = await fetchJson(`/api/takes/${id}`, { timeoutMs: POLL_TIMEOUT_MS });
+        return res.json;
+      } catch {
+        return null;
+      }
+    },
+    visibilityState: () => doc.visibilityState,
+  });
+
   // -- greeting / person data ----------------------------------------------
 
   /**
@@ -567,6 +672,17 @@ export function createRecorderPage(deps = {}) {
     showState("greeting");
   }
 
+  /**
+   * §6.2's one-primary-action rule while the reload banner is up: the
+   * decision at hand is keep-or-not, so "Keep it" is the single primary
+   * and the record buttons are hidden (choosing means deciding — "Not
+   * now" dismisses and restores the greeting's normal hierarchy).
+   */
+  function setRecordControlsHidden(hidden) {
+    el("record-video").hidden = hidden;
+    el("record-voice").hidden = hidden;
+  }
+
   function renderGreeting() {
     el("greeting-title").textContent = `Hi ${person.name}. 💜`;
 
@@ -589,9 +705,11 @@ export function createRecorderPage(deps = {}) {
       bannerTake = open;
       el("banner-line").textContent = bannerLine(estimateMinutes(open.bytes, open.kind));
       el("open-take-banner").hidden = false;
+      setRecordControlsHidden(true);
     } else {
       bannerTake = null;
       el("open-take-banner").hidden = true;
+      setRecordControlsHidden(false);
     }
   }
 
@@ -673,7 +791,36 @@ export function createRecorderPage(deps = {}) {
       showCreateFailure(null);
       return;
     }
-    beginTake(k, chosenMime, localStream, takeIdFromServer);
+    let rec;
+    try {
+      rec = new MediaRecorderCtor(localStream, recorderOptions(k, chosenMime));
+    } catch {
+      // a device that can't construct the recorder for the probed mime:
+      // nothing is recording — stop the tracks, close the orphaned take,
+      // and say so plainly
+      stopTracks(localStream);
+      finishOrphanedTake(takeIdFromServer, chosenMime);
+      showError("We couldn't start the recording — please try again, or ask Josh for help.");
+      return;
+    }
+    beginTake(k, chosenMime, localStream, takeIdFromServer, rec);
+  }
+
+  /**
+   * A take created server-side but never started client-side (recorder
+   * construction or start threw): finish it now as an empty take — Task
+   * 4's uniform empty-take path — rather than leave a 30-minute open
+   * row. Best-effort and tolerated: if it fails, the backstop finalizes
+   * it instead.
+   *
+   * @param {string} id
+   * @param {string} mimeForFinish
+   */
+  function finishOrphanedTake(id, mimeForFinish) {
+    void fetchJson(`/api/takes/${id}/finish`, {
+      method: "POST",
+      body: JSON.stringify({ durationMs: MIN_FINISH_DURATION_MS, mime: mimeForFinish }),
+    }).catch(() => {});
   }
 
   /** §6.7 camera-permission row: plain-language re-allow instructions. */
@@ -702,7 +849,7 @@ export function createRecorderPage(deps = {}) {
     showError("We couldn't start the recording — please check your internet and try again.");
   }
 
-  function beginTake(k, chosenMime, localStream, id) {
+  function beginTake(k, chosenMime, localStream, id, rec) {
     kind = k;
     mime = chosenMime;
     stream = localStream;
@@ -742,7 +889,7 @@ export function createRecorderPage(deps = {}) {
       sha256Hex: defaultSha256Hex,
     });
 
-    recorder = new MediaRecorderCtor(stream, recorderOptions(kind, mime));
+    recorder = rec;
     recorder.ondataavailable = (event) => {
       if (event.data !== null && event.data.size > 0) {
         totalPushed += event.data.size;
@@ -773,12 +920,48 @@ export function createRecorderPage(deps = {}) {
 
     el("elapsed").textContent = "0:00";
     startedAt = Date.now();
-    recorder.start(1000); // 1 s timeslice (§6.3 order 3)
+    try {
+      recorder.start(1000); // 1 s timeslice (§6.3 order 3)
+    } catch {
+      // construction succeeded but start threw (bad state, busy device):
+      // tear down the half-built take, close the orphaned server take,
+      // and say so plainly — never leave a dead greeting + leaked stream
+      failedToStartRecording();
+      return;
+    }
 
     void requestWakeLock();
     heartbeatTimer = setInterval(() => void sendHeartbeat(), heartbeatIntervalMs());
     elapsedTimer = setInterval(onTick, 250);
     showState("recording");
+  }
+
+  /**
+   * Recorder.start() threw after beginTake wired everything — unwind it
+   * all: handlers off, tracks stopped, page state reset, the server take
+   * closed as empty, plain-language error screen with Try-again.
+   */
+  function failedToStartRecording() {
+    const orphanId = takeId;
+    const orphanMime = mime;
+    recorder.ondataavailable = null;
+    recorder.onerror = null;
+    for (const track of stream.getTracks()) {
+      track.onended = null;
+      track.stop();
+    }
+    el("preview").srcObject = null;
+    stopWaveform();
+    stopStatusPoll();
+    recorder = null;
+    stream = null;
+    queue = null;
+    takeId = null;
+    kind = null;
+    mime = null;
+    concluded = false;
+    finishOrphanedTake(orphanId, orphanMime);
+    showError("We couldn't start the recording — please try again, or ask Josh for help.");
   }
 
   function clearTakeTimers() {
@@ -971,6 +1154,13 @@ export function createRecorderPage(deps = {}) {
     // Stop the recorder and wait for its final chunk to reach the queue
     // (dataavailable precedes the stop event — and for MP4 the closing
     // moov atom rides in that final chunk, so it must be flushed).
+    // Deliberately UNBOUNDED: a bound that raced onstop and proceeded
+    // anyway would flush before the final chunk lands — for MP4 that is
+    // a moov-less, unplayable file, i.e. a corrupted take; the
+    // MediaRecorder spec guarantees stop()'s events fire after stop(),
+    // so the pathological never-onstop case costs a dead screen while
+    // the data stays safe server-side and a reload recovers — the bound
+    // is the worse trade.
     await new Promise((resolve) => {
       recorder.onstop = () => resolve();
       if (recorder.state === "inactive") resolve();
@@ -1097,60 +1287,22 @@ export function createRecorderPage(deps = {}) {
   }
 
   /**
-   * Poll take status for the Watch button: 2 s × 5, then 10 s, paused
-   * while hidden, capped at MAX_POLL_ATTEMPTS (~9.5 min — beyond that
-   * the greeting's history list is the durable place the link appears).
+   * Poll take status for the Watch button (the testable poller owns the
+   * cadence, the hidden-tab pause, and the attempt cap; the page owns
+   * what "found" means — status saved + watchUrl → show the link).
    *
    * @param {string} id
    * @param {HTMLElement} anchor
    */
   function startStatusPoll(id, anchor) {
-    stopStatusPoll();
-    pollTakeId = id;
-    pollAnchor = anchor;
-    pollAttempt = 0;
-    pollRunning = true;
-    schedulePoll(statusPollDelayMs(1));
-  }
-
-  function schedulePoll(ms) {
-    pollTimer = setTimeout(() => void runPoll(), ms);
-  }
-
-  async function runPoll() {
-    if (!pollRunning) return;
-    pollAttempt += 1;
-    if (pollAttempt > MAX_POLL_ATTEMPTS) {
-      pollRunning = false;
-      return;
-    }
-    try {
-      const res = await fetchJson(`/api/takes/${pollTakeId}`, { timeoutMs: POLL_TIMEOUT_MS });
-      if (
-        res.status === 200 &&
-        res.json !== null &&
-        res.json.status === "saved" &&
-        typeof res.json.watchUrl === "string" &&
-        res.json.watchUrl !== ""
-      ) {
-        pollAnchor.href = res.json.watchUrl;
-        pollAnchor.hidden = false;
-        pollRunning = false;
-        return;
-      }
-      // finalizing / open / odd — keep waiting
-    } catch {
-      // next attempt
-    }
-    if (pollRunning) schedulePoll(statusPollDelayMs(pollAttempt));
+    poller.start(id, (watchUrl) => {
+      anchor.href = watchUrl;
+      anchor.hidden = false;
+    });
   }
 
   function stopStatusPoll() {
-    pollRunning = false;
-    if (pollTimer !== null) {
-      clearTimeout(pollTimer);
-      pollTimer = null;
-    }
+    poller.stop();
   }
 
   // -- reset / navigation -----------------------------------------------------
@@ -1180,20 +1332,34 @@ export function createRecorderPage(deps = {}) {
     void conclude({ interrupted: true, reason: "interrupted", pagehide: true });
   }
 
+  /**
+   * bfcache restore (Minor 4): a page frozen mid-recording and restored
+   * from the back/forward cache shows the recording state with dead
+   * timers — its take already ended server-side (pagehide's keepalive
+   * finish) or is mid-conclude with no reliable resume. Chosen remedy:
+   * reload — the fresh greeting's banner/history state exactly what was
+   * saved (§6.7's data column), which is honest immediately. The outcome
+   * screens (saved / interrupted) are already correct and their poll
+   * resumes on visible, so only the frozen recording state reloads.
+   */
+  function onPageShow(event) {
+    if (!event.persisted) return;
+    if (recorder !== null && !el("state-recording").hidden) {
+      win.location.reload();
+    }
+  }
+
   function onVisibilityChange() {
     if (doc.visibilityState === "visible") {
       // §6.3 order 5: re-request the wake lock when we come back
       if (recorder !== null && !concluded) {
         void requestWakeLock();
       }
-      // resume a poll paused by hiding
-      if (pollRunning && pollTimer === null) {
-        schedulePoll(statusPollDelayMs(Math.max(1, pollAttempt)));
-      }
-    } else if (pollTimer !== null) {
-      // gentle: never poll from a hidden tab
-      clearTimeout(pollTimer);
-      pollTimer = null;
+      poller.resume(); // re-arms a poll paused by hiding (never double-chains)
+    } else {
+      // gentle: never poll from a hidden tab — cancels the armed attempt;
+      // an in-flight one self-checks visibility before re-arming
+      poller.pause();
     }
   }
 
@@ -1211,6 +1377,7 @@ export function createRecorderPage(deps = {}) {
       // and the server's 30-minute backstop finalizes it (§6.7's data column)
       el("open-take-banner").hidden = true;
       bannerTake = null;
+      setRecordControlsHidden(false); // restore the greeting's hierarchy
     });
     el("error-retry").addEventListener("click", () => win.location.reload());
     // Left deliberately inert (their flows are later tasks, per the plan):
@@ -1222,6 +1389,7 @@ export function createRecorderPage(deps = {}) {
   async function boot() {
     wireStaticButtons();
     win.addEventListener("pagehide", onPageHide);
+    win.addEventListener("pageshow", onPageShow);
     doc.addEventListener("visibilitychange", onVisibilityChange);
 
     token = parseToken(win.location.pathname);

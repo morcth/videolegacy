@@ -6,6 +6,7 @@ import {
   bannerLine,
   captureConstraints,
   createChunkPost,
+  createStatusPoller,
   estimateDurationMs,
   estimateMinutes,
   formatElapsed,
@@ -30,10 +31,7 @@ test("the mime ladder is verbatim from the spec's Global Constraints", () => {
     "video/mp4",
     "video/webm;codecs=vp8,opus",
   ]);
-  assert.deepEqual(MIME_LADDERS.voice, [
-    'audio/mp4;codecs=mp4a.40.2"',
-    "audio/webm;codecs=opus",
-  ]);
+  assert.deepEqual(MIME_LADDERS.voice, ["audio/mp4;codecs=mp4a.40.2", "audio/webm;codecs=opus"]);
 });
 
 test("pickMime walks the video ladder: mp4-codecs → mp4 → webm → null", () => {
@@ -47,7 +45,7 @@ test("pickMime walks the video ladder: mp4-codecs → mp4 → webm → null", ()
 });
 
 test("pickMime walks the voice ladder: audio/mp4-codecs → audio/webm → null", () => {
-  assert.equal(pickMime("voice", () => true), 'audio/mp4;codecs=mp4a.40.2"');
+  assert.equal(pickMime("voice", () => true), "audio/mp4;codecs=mp4a.40.2");
   assert.equal(pickMime("voice", (t) => t === "audio/webm;codecs=opus"), "audio/webm;codecs=opus");
   assert.equal(pickMime("voice", () => false), null);
 });
@@ -66,7 +64,7 @@ test("pickMime is a runtime probe, never an assumption — the device is actuall
     early.push(t);
     return true;
   });
-  assert.deepEqual(early, ['audio/mp4;codecs=mp4a.40.2"']);
+  assert.deepEqual(early, ["audio/mp4;codecs=mp4a.40.2"]);
 });
 
 // ---------------------------------------------------------------------------
@@ -238,6 +236,139 @@ test("status polling starts quick, then settles to a gentle cadence", () => {
   assert.equal(statusPollDelayMs(6), 10_000);
   assert.equal(statusPollDelayMs(50), 10_000);
 });
+
+// ---------------------------------------------------------------------------
+// The status poller for the Watch button (page-layer seam: no DOM — fetch,
+// visibility, and delay are injected)
+// ---------------------------------------------------------------------------
+
+const settle = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("the status poller fetches until saved, hands over the watch link, then stops", async () => {
+  const calls = [];
+  const poller = createStatusPoller({
+    fetchStatus: async (id) => {
+      calls.push(id);
+      if (calls.length < 3) return { status: "finalizing" };
+      return { status: "saved", watchUrl: "https://drive.example/w" };
+    },
+    visibilityState: () => "visible",
+    delayMs: () => 5,
+  });
+  const saved = [];
+  poller.start("take1", (url) => saved.push(url));
+  await settle(80);
+  assert.deepEqual(saved, ["https://drive.example/w"]);
+  assert.deepEqual(calls, ["take1", "take1", "take1"]); // stopped after the saved answer
+});
+
+test("a poll completing while the tab is hidden does not re-arm — a hidden tab never polls", async () => {
+  let visibility = "visible";
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const calls = [];
+  const poller = createStatusPoller({
+    fetchStatus: async () => {
+      calls.push(1);
+      if (calls.length === 1) await gate; // the first poll straddles the hide
+      return { status: "finalizing" };
+    },
+    visibilityState: () => visibility,
+    delayMs: () => 5,
+  });
+  poller.start("take1", () => {});
+  await settle(20);
+  visibility = "hidden"; // hide while the first poll is mid-flight
+  release();
+  await settle(60);
+  assert.equal(calls.length, 1, "the hidden tab must not re-arm the poll");
+
+  visibility = "visible";
+  poller.resume();
+  await settle(80);
+  assert.ok(calls.length > 1, "coming back resumes the poll");
+});
+
+test("pause cancels the armed next poll; resume re-arms it", async () => {
+  const calls = [];
+  const poller = createStatusPoller({
+    fetchStatus: async () => {
+      calls.push(1);
+      return { status: "finalizing" };
+    },
+    visibilityState: () => "visible",
+    delayMs: () => 30,
+  });
+  poller.start("t", () => {});
+  await settle(10); // the first poll is still armed
+  poller.pause(); // hidden before it fires
+  await settle(80);
+  assert.equal(calls.length, 0, "the armed poll was cancelled");
+  poller.resume();
+  await settle(120);
+  assert.ok(calls.length >= 1, "resume re-arms the poll");
+});
+
+test("resume during an in-flight poll does not start a second chain", async () => {
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const calls = [];
+  const poller = createStatusPoller({
+    fetchStatus: async () => {
+      calls.push(1);
+      await gate;
+      return { status: "saved", watchUrl: "u" };
+    },
+    visibilityState: () => "visible",
+    delayMs: () => 5,
+  });
+  const saved = [];
+  poller.start("t", (url) => saved.push(url));
+  await settle(20); // first poll in flight
+  poller.resume(); // visible-again while it is still in flight
+  await settle(20);
+  release();
+  await settle(40);
+  assert.equal(calls.length, 1, "one chain only");
+  assert.deepEqual(saved, ["u"]);
+});
+
+test("the poll stops after its attempt cap", async () => {
+  const calls = [];
+  const poller = createStatusPoller({
+    fetchStatus: async () => {
+      calls.push(1);
+      return { status: "finalizing" };
+    },
+    visibilityState: () => "visible",
+    delayMs: () => 1,
+    maxAttempts: 4,
+  });
+  poller.start("t", () => {});
+  await settle(60);
+  assert.equal(calls.length, 4);
+});
+
+test("a failed status fetch (network/404) is retried, not fatal", async () => {
+  const calls = [];
+  const poller = createStatusPoller({
+    fetchStatus: async () => {
+      calls.push(1);
+      throw new Error("offline");
+    },
+    visibilityState: () => "visible",
+    delayMs: () => 5,
+    maxAttempts: 3,
+  });
+  poller.start("t", () => {});
+  await settle(80);
+  assert.equal(calls.length, 3);
+});
+
 
 // ---------------------------------------------------------------------------
 // The chunk POST wrapper (Task 5 carry-forward: the page owns timeout/abort)
