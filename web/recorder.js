@@ -550,6 +550,7 @@ const SECTION_IDS = [
   "state-interrupted",
   "state-below-floor",
   "state-error",
+  "state-verify",
 ];
 
 /**
@@ -580,6 +581,8 @@ export function createRecorderPage(deps = {}) {
   let token = null;
   let person = null;
   let bannerTake = null;
+  /** In-flight guard for the recovery buttons — a double-tap must not burn attempts. */
+  let recoverBusy = false;
 
   // Per-take state (reset by beginTake).
   let kind = null;
@@ -712,6 +715,12 @@ export function createRecorderPage(deps = {}) {
       showError("We couldn't reach the story saver — please check your internet and reload the page.");
       return;
     }
+    if (res.status === 403) {
+      // §6.1a's one wall: this device isn't remembered. The page behind it
+      // (record + history) waits until the email code is typed here.
+      showVerify(true);
+      return;
+    }
     if (res.status === 404) {
       showError("This link isn't working — ask Josh to re-send it.");
       return;
@@ -723,6 +732,102 @@ export function createRecorderPage(deps = {}) {
     person = res.json;
     renderGreeting();
     showState("greeting");
+  }
+
+  // -- the once-per-device email code (§6.1a ladder, §6.2 recovery) --------
+
+  /**
+   * The verify state serves two entries: the wall (a second device, from
+   * loadPerson's 403 — no way back until a code succeeds) and the
+   * greeting's quiet "Lost your link?" line (voluntary, so "back" is
+   * offered). Success navigates to the fresh link the check returns; the
+   * old one retired server-side.
+   *
+   * @param {boolean} walled
+   */
+  function showVerify(walled) {
+    el("verify-subtitle").textContent = walled
+      ? "We haven't seen this device before."
+      : "We can email you a code for this page.";
+    el("verify-cancel").hidden = walled;
+    showState("verify");
+    el("recover-email").focus();
+  }
+
+  /** @param {string} copy */
+  function showRecoverError(copy) {
+    el("recover-error").textContent = copy;
+    el("recover-error").hidden = false;
+  }
+
+  async function onRecoverSend() {
+    if (recoverBusy) return;
+    const email = el("recover-email").value.trim();
+    if (email === "") {
+      showRecoverError("Please type your email first.");
+      return;
+    }
+    recoverBusy = true;
+    let res;
+    try {
+      res = await fetchJson("/api/recover/start", {
+        method: "POST",
+        body: JSON.stringify({ email }),
+      });
+    } catch {
+      recoverBusy = false;
+      showRecoverError("We couldn't reach the email sender — please check your internet and try again.");
+      return;
+    } finally {
+      recoverBusy = false;
+    }
+    // The server answers the same whether or not the address is on file —
+    // the copy below is honest about that without naming it.
+    if (res.status !== 200) {
+      showRecoverError("We couldn't start the code email — please try again.");
+      return;
+    }
+    el("recover-error").hidden = true;
+    el("recover-sent").hidden = false;
+    el("recover-code").hidden = false;
+    el("recover-code-label").hidden = false;
+    el("recover-check").hidden = false;
+    el("recover-code").focus();
+  }
+
+  async function onRecoverCheck() {
+    if (recoverBusy) return;
+    const email = el("recover-email").value.trim();
+    const code = el("recover-code").value.trim();
+    if (!/^\d{6}$/.test(code)) {
+      showRecoverError("Please type the 6-digit code from the email.");
+      return;
+    }
+    recoverBusy = true;
+    let res;
+    try {
+      res = await fetchJson("/api/recover/check", {
+        method: "POST",
+        body: JSON.stringify({ email, code }),
+      });
+    } catch {
+      recoverBusy = false;
+      showRecoverError("We couldn't reach the story saver — please try again.");
+      return;
+    } finally {
+      recoverBusy = false;
+    }
+    if (res.status === 200 && res.json !== null && typeof res.json.url === "string") {
+      // The page is the person's again — the fresh link, on this device.
+      // replace(): the old URL is dead; the Back button should not offer it.
+      win.location.replace(res.json.url);
+      return;
+    }
+    if (res.status === 429) {
+      showRecoverError("Too many tries — please wait a few minutes, or ask Josh to re-send your link.");
+      return;
+    }
+    showRecoverError("That code didn't match — please check the email and try again.");
   }
 
   /**
@@ -1523,8 +1628,13 @@ export function createRecorderPage(deps = {}) {
       setRecordControlsHidden(false); // restore the greeting's hierarchy
     });
     el("error-retry").addEventListener("click", () => win.location.reload());
-    // Left deliberately inert (their flows are later tasks, per the plan):
-    //   - "Lost your link? We can email you a code." → Task 8's email-code flow
+    // §6.2's quiet line is the recovery flow's entry point; the verify
+    // state itself is shared with the wall (see showVerify).
+    el("lost-link").addEventListener("click", () => showVerify(false));
+    el("verify-cancel").addEventListener("click", () => showState("greeting"));
+    el("recover-send").addEventListener("click", () => void onRecoverSend());
+    el("recover-check").addEventListener("click", () => void onRecoverCheck());
+    // Left deliberately inert (its flow is a later task, per the plan):
     //   - "Not right? Ask Josh to delete" → Task 12's delete-request endpoint
   }
 

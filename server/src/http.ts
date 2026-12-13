@@ -11,6 +11,13 @@ import { fileURLToPath } from "node:url";
 import { Router } from "./router.js";
 import { hashToken } from "./tokens.js";
 import { createIngest, type AppendResult, type Ingest } from "./ingest.js";
+import {
+  createIdentity,
+  deviceCookieHeader,
+  generateDeviceId,
+  parseDeviceCookie,
+  type Identity,
+} from "./identity.js";
 import type { Config } from "./config.js";
 import { DailyByteLimitError, type Db, type TakeRow } from "./db.js";
 
@@ -31,6 +38,12 @@ export interface HttpDeps {
   cfg: Config;
   /** Root for take files and other runtime state (Task 3 on). */
   dataDir: string;
+  /**
+   * The identity ladder (Task 8). Built from db+cfg when omitted — the
+   * production path; tests inject one with a fake clock and a recording
+   * code-email sender.
+   */
+  identity?: Identity;
 }
 
 export interface Servers {
@@ -116,12 +129,13 @@ const CONTENT_TYPES: Readonly<Record<string, string>> = {
 export function createHttpServer(deps: HttpDeps): Servers {
   const limiter = new RateLimiter(REQUESTS_PER_MINUTE, RATE_WINDOW_MS);
   const ingest = createIngest({ db: deps.db, dataDir: deps.dataDir });
+  const identity = deps.identity ?? createIdentity({ db: deps.db, cfg: deps.cfg });
   const router = new Router()
     .add("GET", "/r/:token", (req, res, params) => {
-      serveTokenPage(deps, res, params.token);
+      serveTokenPage(deps, identity, req, res, params.token);
     })
     .add("GET", "/api/person", (req, res) => {
-      servePersonApi(deps, ingest, req, res);
+      servePersonApi(deps, identity, ingest, req, res);
     })
     .add("POST", "/api/takes", (req, res) => serveCreateTake(deps, ingest, req, res))
     .add("GET", "/api/takes/:id", (req, res, params) => {
@@ -135,7 +149,9 @@ export function createHttpServer(deps: HttpDeps): Servers {
     )
     .add("POST", "/api/takes/:id/finish", (req, res, params) =>
       serveFinish(deps, ingest, req, res, params.id),
-    );
+    )
+    .add("POST", "/api/recover/start", (req, res) => serveRecoverStart(deps, identity, req, res))
+    .add("POST", "/api/recover/check", (req, res) => serveRecoverCheck(deps, identity, req, res));
 
   const publicServer = createServer((req, res) => {
     void handlePublicRequest(deps, limiter, router, req, res);
@@ -252,10 +268,30 @@ function clientIp(req: IncomingMessage): string {
  * page then loads /recorder.js and fetches its own data from
  * /api/person). Mistyped, rotated, revoked, and unknown tokens all serve
  * the same plain-language page — dead is dead, and no state is revealed.
+ *
+ * The identity ladder's one page-level gate (spec §6.1a): grace and
+ * remembered visits register the device and (re)set the `vl_dev` cookie —
+ * the first silently, every later one sliding its ~1-year window. A
+ * code-required visit gets the same page shell but NO cookie: the page's
+ * own /api/person call is what shows the wall (the verifying device is
+ * remembered by /api/recover/check, never by the page itself).
  */
-function serveTokenPage(deps: HttpDeps, res: ServerResponse, token: string): void {
+function serveTokenPage(
+  deps: HttpDeps,
+  identity: Identity,
+  req: IncomingMessage,
+  res: ServerResponse,
+  token: string,
+): void {
   const resolved = deps.db.lookupToken(token);
   if (resolved !== null && "person" in resolved) {
+    const cookieId = parseDeviceCookie(req.headers.cookie);
+    const gate = identity.deviceGate(resolved.person.id, cookieId);
+    if (gate !== "code-required") {
+      const id = cookieId ?? generateDeviceId();
+      identity.rememberDevice(resolved.person.id, id);
+      res.setHeader("set-cookie", deviceCookieHeader(id));
+    }
     serveStatic("/index.html", res);
     return;
   }
@@ -263,9 +299,17 @@ function serveTokenPage(deps: HttpDeps, res: ServerResponse, token: string): voi
   res.end(MISTYPED_PAGE);
 }
 
-/** `GET /api/person?token=<slug-tail>` → the name, saved-take history, and open-take banner state — or a plain 404. */
+/**
+ * `GET /api/person?token=<slug-tail>` → the name, saved-take history, and
+ * open-take banner state — or a plain 404. The wall's data-side gate: a
+ * live token from a non-remembered device gets 403 `{codeRequired: true}`
+ * (spec §6.1a: "record and history both sit behind it"). This route never
+ * writes registry state — the page load at `/r/:token` is the visit that
+ * registers; this only enforces.
+ */
 function servePersonApi(
   deps: HttpDeps,
+  identity: Identity,
   ingest: Ingest,
   req: IncomingMessage,
   res: ServerResponse,
@@ -275,6 +319,11 @@ function servePersonApi(
   const resolved = token === null ? null : deps.db.lookupToken(token);
   if (resolved === null || !("person" in resolved)) {
     plainNotFound(res, isApiPath(url.pathname));
+    return;
+  }
+  const gate = identity.deviceGate(resolved.person.id, parseDeviceCookie(req.headers.cookie));
+  if (gate === "code-required") {
+    jsonReply(res, 403, { codeRequired: true });
     return;
   }
   const history = deps.db.listTakesForPerson(resolved.person.id).map(toTakeSummary);
@@ -534,6 +583,107 @@ async function serveFinish(
       jsonReply(res, 410, { status: result.takeStatus, savedBytes: result.savedBytes });
       return;
   }
+}
+
+/**
+ * `POST /api/recover/start {email}` → 200 `{ok: true}` — byte-identical
+ * for known, unknown, locked, and revoked addresses (no enumeration; the
+ * response never waits on the mailer). A missing or non-string email is a
+ * shape error, not an existence signal. Tokenless, so it rides the per-IP
+ * rate bucket like every other tokenless route.
+ */
+async function serveRecoverStart(
+  deps: HttpDeps,
+  identity: Identity,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
+  const read = await readBodyCapped(req, deps.cfg.limits.maxBodyBytes, () => {
+    plainReply(res, 413, BODY_TOO_LARGE);
+  });
+  if (!read.ok) {
+    if (read.reason === "read-failed" && !res.headersSent) {
+      jsonReply(res, 400, { error: "malformed" });
+    }
+    return;
+  }
+  let payload: unknown;
+  try {
+    payload = JSON.parse(read.body.toString("utf8"));
+  } catch {
+    jsonReply(res, 400, { error: "malformed" });
+    return;
+  }
+  const email = isRecord(payload) && typeof payload.email === "string" ? payload.email.trim() : null;
+  if (email === null || email === "" || email.length > 254) {
+    jsonReply(res, 400, { error: "malformed" });
+    return;
+  }
+  identity.issueCode(email);
+  jsonReply(res, 200, { ok: true });
+}
+
+/**
+ * `POST /api/recover/check {email, code}` → 200 `{url}` (the fresh link;
+ * the old one retired) / 400 `{error:"bad"}` / 429 `{error:"locked"}`.
+ *
+ * On success the ROUTE does what the identity interface leaves to it: it
+ * remembers the device that just proved the inbox (spec §6.1a: "…then is
+ * remembered") — reusing the request's existing `vl_dev` cookie when
+ * present (a shared iPad's cookie must never be stomped: it also
+ * remembers the other partner) and setting a fresh one otherwise. The
+ * registry was just reset by the rotation, so this device becomes the
+ * fresh link's known device; the page navigates to the returned url and
+ * its next /api/person call is remembered.
+ */
+async function serveRecoverCheck(
+  deps: HttpDeps,
+  identity: Identity,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<void> {
+  const read = await readBodyCapped(req, deps.cfg.limits.maxBodyBytes, () => {
+    plainReply(res, 413, BODY_TOO_LARGE);
+  });
+  if (!read.ok) {
+    if (read.reason === "read-failed" && !res.headersSent) {
+      jsonReply(res, 400, { error: "malformed" });
+    }
+    return;
+  }
+  let payload: unknown;
+  try {
+    payload = JSON.parse(read.body.toString("utf8"));
+  } catch {
+    jsonReply(res, 400, { error: "malformed" });
+    return;
+  }
+  const email = isRecord(payload) && typeof payload.email === "string" ? payload.email.trim() : null;
+  const code = isRecord(payload) && typeof payload.code === "string" ? payload.code : null;
+  if (email === null || email === "" || email.length > 254 || code === null) {
+    jsonReply(res, 400, { error: "malformed" });
+    return;
+  }
+  const result = identity.checkCode(email, code);
+  if (result === "bad") {
+    jsonReply(res, 400, { error: "bad" });
+    return;
+  }
+  if (result === "locked") {
+    jsonReply(res, 429, { error: "locked" });
+    return;
+  }
+  const person = deps.db.getPersonByEmail(email);
+  if (person === undefined) {
+    // Unreachable in-process (checkCode just rotated for this email), but
+    // never hand out a success without a person to remember.
+    jsonReply(res, 400, { error: "bad" });
+    return;
+  }
+  const cookieId = parseDeviceCookie(req.headers.cookie) ?? generateDeviceId();
+  identity.rememberDevice(person.id, cookieId);
+  res.setHeader("set-cookie", deviceCookieHeader(cookieId));
+  jsonReply(res, 200, { url: result.url });
 }
 
 /** Read a request body up to `cap` bytes, then discard the rest (I5, bounded memory). */

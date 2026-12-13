@@ -113,6 +113,39 @@ const MIGRATIONS: readonly Migration[] = [
       UPDATE takes SET last_seen_at = started_at WHERE last_seen_at IS NULL;
     `,
   },
+  {
+    id: 5,
+    name: "identity_devices_and_recovery",
+    // Task 8 (spec §6.1a), additive: the remembered-device registry and
+    // the recovery-code store. Both hold sha256 HEX DIGESTS ONLY — a raw
+    // cookie id or code never touches disk. `devices` is person-scoped
+    // (a couple sharing one iPad each get their own rows; the same
+    // cookie hash may appear under several people). `recovery_codes`
+    // keeps one outstanding code per person with its attempts and
+    // per-email lockout.
+    sql: `
+      CREATE TABLE devices (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        person_id INTEGER NOT NULL REFERENCES people(id),
+        hash TEXT NOT NULL,
+        first_seen TEXT NOT NULL,
+        last_seen TEXT NOT NULL
+      );
+
+      CREATE UNIQUE INDEX idx_devices_person_hash ON devices(person_id, hash);
+      CREATE INDEX idx_devices_person ON devices(person_id);
+
+      CREATE TABLE recovery_codes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        person_id INTEGER NOT NULL UNIQUE REFERENCES people(id),
+        email TEXT NOT NULL,
+        hash TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        locked_until TEXT
+      );
+    `,
+  },
 ];
 
 interface TokenRow {
@@ -151,6 +184,34 @@ export interface TakeRow {
   duration: number | null;
 }
 
+/**
+ * One remembered device (spec §6.1a). `hash` is the sha256 hex of the raw
+ * `vl_dev` cookie id — the id itself never lands in the store. Timestamps
+ * are ISO strings stamped by the identity layer's clock, never SQL
+ * defaults, so fake-clock tests stay deterministic.
+ */
+export interface DeviceRow {
+  person_id: number;
+  hash: string;
+  first_seen: string;
+  last_seen: string;
+}
+
+/**
+ * The one outstanding recovery code per person (spec §6.1a): sha256 hex of
+ * the 6-digit code, its expiry, the wrong-attempt count, and the per-email
+ * lockout deadline (null when not locked). Replacing the row on re-issue
+ * keeps `locked_until` — a lockout survives a fresh code.
+ */
+export interface RecoveryRow {
+  person_id: number;
+  email: string;
+  hash: string;
+  expires_at: string;
+  attempts: number;
+  locked_until: string | null;
+}
+
 interface Statements {
   createPerson: Database.Statement;
   getPerson: Database.Statement;
@@ -173,6 +234,16 @@ interface Statements {
   setTakeBytes: Database.Statement;
   countTakesToday: Database.Statement;
   sumTakeBytesToday: Database.Statement;
+  upsertDevice: Database.Statement;
+  getDevice: Database.Statement;
+  countDevices: Database.Statement;
+  clearDevices: Database.Statement;
+  getPersonByEmail: Database.Statement;
+  upsertRecoveryCode: Database.Statement;
+  getRecoveryCode: Database.Statement;
+  bumpRecoveryAttempts: Database.Statement;
+  setRecoveryLockout: Database.Statement;
+  deleteRecoveryCode: Database.Statement;
 }
 
 function toPerson(row: PersonRow): Person {
@@ -285,6 +356,36 @@ export class Db {
       sumTakeBytesToday: this.db.prepare(
         "SELECT COALESCE(SUM(bytes), 0) AS total FROM takes WHERE person_id = ? AND substr(started_at, 1, 10) = ?",
       ),
+      upsertDevice: this.db.prepare(`
+        INSERT INTO devices (person_id, hash, first_seen, last_seen) VALUES (?, ?, ?, ?)
+        ON CONFLICT(person_id, hash) DO UPDATE SET last_seen = excluded.last_seen
+      `),
+      getDevice: this.db.prepare(
+        "SELECT person_id, hash, first_seen, last_seen FROM devices WHERE person_id = ? AND hash = ?",
+      ),
+      countDevices: this.db.prepare("SELECT COUNT(*) AS n FROM devices WHERE person_id = ?"),
+      clearDevices: this.db.prepare("DELETE FROM devices WHERE person_id = ?"),
+      getPersonByEmail: this.db.prepare(
+        "SELECT id, name, email, slug, revoked FROM people WHERE email IS NOT NULL AND lower(email) = lower(?) ORDER BY id LIMIT 1",
+      ),
+      upsertRecoveryCode: this.db.prepare(`
+        INSERT INTO recovery_codes (person_id, email, hash, expires_at) VALUES (?, ?, ?, ?)
+        ON CONFLICT(person_id) DO UPDATE SET
+          email = excluded.email,
+          hash = excluded.hash,
+          expires_at = excluded.expires_at,
+          attempts = 0
+      `),
+      getRecoveryCode: this.db.prepare(
+        "SELECT person_id, email, hash, expires_at, attempts, locked_until FROM recovery_codes WHERE person_id = ?",
+      ),
+      bumpRecoveryAttempts: this.db.prepare(
+        "UPDATE recovery_codes SET attempts = attempts + 1 WHERE person_id = ?",
+      ),
+      setRecoveryLockout: this.db.prepare(
+        "UPDATE recovery_codes SET locked_until = ? WHERE person_id = ?",
+      ),
+      deleteRecoveryCode: this.db.prepare("DELETE FROM recovery_codes WHERE person_id = ?"),
     };
   }
 
@@ -558,6 +659,77 @@ export class Db {
     if (info.changes === 0) {
       throw new Error(`recordEmail: no person ${personId}`);
     }
+  }
+
+  /**
+   * The person (if any) whose recorded email matches — case-insensitive,
+   * the way mail works. First match by id when a roster ever repeats an
+   * address (degenerate for a family, deterministic regardless). Used by
+   * the identity ladder's recovery flow; `undefined` for "no such email".
+   */
+  getPersonByEmail(email: string): Person | undefined {
+    const row = this.stmt.getPersonByEmail.get(email) as PersonRow | undefined;
+    return row === undefined ? undefined : toPerson(row);
+  }
+
+  /**
+   * Register a remembered device, or slide an existing one's `last_seen`
+   * (spec §6.1a: every qualifying visit renews the ~1-year window). The
+   * hash is the sha256 hex of the raw cookie id; timestamps come from the
+   * identity layer's clock, never SQL.
+   */
+  rememberDevice(personId: number, hash: string, nowIso: string): void {
+    this.stmt.upsertDevice.run(personId, hash, nowIso, nowIso);
+  }
+
+  /** The person's remembered device row for a cookie hash, if any. */
+  getDevice(personId: number, hash: string): DeviceRow | undefined {
+    return this.stmt.getDevice.get(personId, hash) as DeviceRow | undefined;
+  }
+
+  /** How many devices the person has registered — zero means a fresh/rotated registry. */
+  countDevices(personId: number): number {
+    return (this.stmt.countDevices.get(personId) as { n: number }).n;
+  }
+
+  /**
+   * Empty the person's device registry — the reset half of rotation
+   * (spec §6.1a: recovery or suspicion). Called by `checkCode`'s success
+   * path; Task 12's admin revoke/reissue will call it too.
+   */
+  clearDevices(personId: number): void {
+    this.stmt.clearDevices.run(personId);
+  }
+
+  /** Store (or replace) the person's one outstanding recovery code. Keeps any lockout. */
+  upsertRecoveryCode(
+    personId: number,
+    email: string,
+    hash: string,
+    expiresAtIso: string,
+  ): void {
+    this.stmt.upsertRecoveryCode.run(personId, email, hash, expiresAtIso);
+  }
+
+  /** The person's outstanding recovery code row, if any. */
+  getRecoveryCode(personId: number): RecoveryRow | undefined {
+    return this.stmt.getRecoveryCode.get(personId) as RecoveryRow | undefined;
+  }
+
+  /** Count one more wrong code attempt; returns the new attempt count. */
+  bumpRecoveryAttempts(personId: number): number {
+    this.stmt.bumpRecoveryAttempts.run(personId);
+    return (this.stmt.getRecoveryCode.get(personId) as RecoveryRow | undefined)?.attempts ?? 0;
+  }
+
+  /** Set (or clear, with null) the person's recovery lockout deadline. */
+  setRecoveryLockout(personId: number, lockedUntilIso: string | null): void {
+    this.stmt.setRecoveryLockout.run(lockedUntilIso, personId);
+  }
+
+  /** Drop the person's outstanding code — one-time use on success. */
+  deleteRecoveryCode(personId: number): void {
+    this.stmt.deleteRecoveryCode.run(personId);
   }
 
   /** Idempotent: safe to call from signal handlers and test teardown. */

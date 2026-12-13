@@ -5,7 +5,8 @@
  * and mic; MediaRecorder produces a real container, so ffprobe verifies
  * the take file the way the Task-9 pipeline will.
  *
- * Five specs — the plan's Task 7 three, plus the two pilot findings:
+ * Six specs — the plan's Task 7 three, the two pilot findings, and the
+ * identity-ladder wall:
  *
  *  1. full flow — greeting → 3 s recording → stop → chunked PUTs ≤ 15 MB
  *     (I5) → one intact file under <dataDir>/takes/ (ffprobe: valid
@@ -23,13 +24,20 @@
  *  5. voice-after-voice (the pilot's waveform finding) — the second voice
  *     take's waveform canvas keeps drawing: one running AudioContext for
  *     the page (the read-only __E2E_WAVEFORM probe) and live canvas
- *     snapshots that differ.
+ *     snapshots that differ;
+ *  6. Task 8's addition — the identity ladder's wall: a second device (a
+ *     fresh context) meets the email-code wall, and typing the code (the
+ *     mailer replaced by the product's own identity module against the
+ *     same store) returns the page: the fresh link, remembered, greeting.
  */
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import Database from "better-sqlite3";
 import { test, expect } from "playwright/test";
 import { ffprobe } from "./dev-host-env.mjs";
+
+const repoRoot = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 
 /** `window.__E2E_QUEUE_CAP_BYTES` — the page's one e2e-only knob. */
 const E2E_QUEUE_CAP_BYTES = 120_000;
@@ -51,6 +59,34 @@ function takeIdFromChunkUrl(url) {
   return new URL(url).pathname.split("/")[3];
 }
 
+/**
+ * Task 8's identity ladder, honestly: the device registry is person-scoped
+ * and every spec gets a FRESH Playwright context — a cookie-less second
+ * device. A spec that re-used the previous spec's registry state would be
+ * walled (code-required) before its greeting. So each spec starts the way
+ * the admin flow hands a link out: rotate the person's token and reset
+ * the registry with it (the rotation-reset rule, spec §6.1a) — the spec's
+ * first page load is then the fresh link's first device: GRACE, the
+ * walking skeleton's primary path, wall on. Spec 2's re-open in the SAME
+ * context keeps the vl_dev cookie and exercises the remembered path.
+ *
+ * @param {{dbPath: string, personId: number, baseUrl: string}} rt
+ * @returns {Promise<string>} the fresh slug-tail token
+ */
+async function freshLink(rt) {
+  const { openDb } = await import(
+    pathToFileURL(join(repoRoot, "dist/server/src/db.js")).href
+  );
+  const db = openDb(rt.dbPath, rt.baseUrl);
+  try {
+    db.clearDevices(rt.personId);
+    const { url } = db.issueToken(rt.personId);
+    return url.slice(url.lastIndexOf("/") + 1);
+  } finally {
+    db.close();
+  }
+}
+
 /** The take row, straight from the seeded store (read-only connection). */
 function takeRow(dbPath, takeId) {
   const db = new Database(dbPath, { readonly: true });
@@ -63,6 +99,7 @@ function takeRow(dbPath, takeId) {
 
 test("full flow: fake camera → chunks ≤ 15 MB → one intact, ffprobe-valid file → Saved", async ({ page }) => {
   const rt = runtime();
+  const token = await freshLink(rt);
 
   const chunkSizes = [];
   let takeId = "";
@@ -75,7 +112,7 @@ test("full flow: fake camera → chunks ≤ 15 MB → one intact, ffprobe-valid 
     await route.continue();
   });
 
-  await page.goto(`${rt.baseUrl}/r/${rt.token}`);
+  await page.goto(`${rt.baseUrl}/r/${token}`);
   await expect(page.locator("#state-greeting")).toBeVisible();
   await expect(page.locator("#greeting-title")).toHaveText("Hi Mom. 💜");
 
@@ -147,8 +184,9 @@ test("full flow: fake camera → chunks ≤ 15 MB → one intact, ffprobe-valid 
 
 test("reload mid-recording → the open-take banner offers what was saved (§6.7 tab-discard)", async ({ page }) => {
   const rt = runtime();
+  const token = await freshLink(rt);
 
-  await page.goto(`${rt.baseUrl}/r/${rt.token}`);
+  await page.goto(`${rt.baseUrl}/r/${token}`);
   await expect(page.locator("#greeting-title")).toHaveText("Hi Mom. 💜");
   await page.click("#record-video");
   await expect(page.locator("#state-recording")).toBeVisible();
@@ -173,15 +211,25 @@ test("reload mid-recording → the open-take banner offers what was saved (§6.7
   await page.close();
   await page.context().setOffline(false);
   const page2 = await page.context().newPage();
-  await page2.goto(`${rt.baseUrl}/r/${rt.token}`);
+  // same context = the vl_dev cookie the first load set (grace): this
+  // re-open is the REMEMBERED rung of the ladder — and the behavioral pin
+  // that Chromium keeps the wall's Secure cookie on http://localhost.
+  await page2.goto(`${rt.baseUrl}/r/${token}`);
 
   await expect(page2.locator("#open-take-banner")).toBeVisible();
   await expect(page2.locator("#banner-line")).toHaveText("We saved less than a minute from earlier.");
   // §6.2's one-primary rule: while the banner decides, no record buttons
   await expect(page2.locator("#record-video")).toBeHidden();
 
-  // server truth: the take is still open with durable bytes
-  const person = await (await fetch(`${rt.baseUrl}/api/person?token=${rt.token}`)).json();
+  // server truth: the take is still open with durable bytes. Node's fetch
+  // has no cookie jar — carry the browser's vl_dev cookie by hand so this
+  // stays the remembered device, not a wallable second one.
+  const [vlDev] = (await page2.context().cookies(rt.baseUrl)).filter((c) => c.name === "vl_dev");
+  const person = await (
+    await fetch(`${rt.baseUrl}/api/person?token=${token}`, {
+      headers: vlDev ? { cookie: `vl_dev=${vlDev.value}` } : {},
+    })
+  ).json();
   expect(person.openTake).not.toBeNull();
   expect(person.openTake.bytes).toBeGreaterThan(0);
 
@@ -193,6 +241,7 @@ test("reload mid-recording → the open-take banner offers what was saved (§6.7
 
 test("sustained chunk failure stops politely at the queue cap (§6.7 network down > cap)", async ({ page }) => {
   const rt = runtime();
+  const token = await freshLink(rt);
 
   // The page's e2e-only cap seam: the real 30 MB cap needs ~12 minutes at
   // fake-media bitrates (~40–50 KB/s); 120 KB crosses it in a few seconds
@@ -208,7 +257,7 @@ test("sustained chunk failure stops politely at the queue cap (§6.7 network dow
     return route.abort();
   });
 
-  await page.goto(`${rt.baseUrl}/r/${rt.token}`);
+  await page.goto(`${rt.baseUrl}/r/${token}`);
   await page.click("#record-video");
   await expect(page.locator("#state-recording")).toBeVisible();
 
@@ -235,10 +284,11 @@ test("sustained chunk failure stops politely at the queue cap (§6.7 network dow
 
 test("portrait: the preview dominates the recording state — centered, no dead space (pilot finding)", async ({ page }) => {
   const rt = runtime();
+  const token = await freshLink(rt);
 
   // the pilot's phone in portrait (iPhone-class viewport)
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto(`${rt.baseUrl}/r/${rt.token}`);
+  await page.goto(`${rt.baseUrl}/r/${token}`);
   await page.click("#record-video");
   await expect(page.locator("#state-recording")).toBeVisible();
   // let the first preview frame and layout settle
@@ -266,11 +316,12 @@ test("portrait: the preview dominates the recording state — centered, no dead 
 
 test("voice after voice: the waveform stays live on the second take (pilot finding)", async ({ page }) => {
   const rt = runtime();
+  const token = await freshLink(rt);
 
   // opt in to the page's read-only waveform probe (see wireWaveformProbe
   // in web/recorder.js — same e2e-seam pattern as __E2E_QUEUE_CAP_BYTES)
   await page.addInitScript("window.__E2E_WAVEFORM_PROBE = true;");
-  await page.goto(`${rt.baseUrl}/r/${rt.token}`);
+  await page.goto(`${rt.baseUrl}/r/${token}`);
   await expect(page.locator("#greeting-title")).toHaveText("Hi Mom. 💜");
 
   const canvas = page.locator("#waveform");
@@ -338,4 +389,70 @@ test("voice after voice: the waveform stays live on the second take (pilot findi
   expect(await snapshot(), "take 2's waveform must draw after a first voice take").not.toBe(second);
 
   await stopToSaved();
+});
+
+test("the wall: a second device codes once, then the page is its own again (§6.1a ladder)", async ({ page, context }) => {
+  const rt = runtime();
+  const token = await freshLink(rt);
+
+  // device 1 (this spec's context): the fresh link's first device — grace
+  await page.goto(`${rt.baseUrl}/r/${token}`);
+  await expect(page.locator("#greeting-title")).toHaveText("Hi Mom. 💜");
+
+  // device 2: a FRESH context — no vl_dev cookie — meets the wall: the
+  // verify state, record and history both behind it (§6.1a "one wall")
+  const device2 = await context.browser().newContext();
+  const page2 = await device2.newPage();
+  await page2.goto(`${rt.baseUrl}/r/${token}`);
+  await expect(page2.locator("#state-verify")).toBeVisible();
+  await expect(page2.locator("#record-video")).toBeHidden();
+  await expect(page2.locator("#verify-cancel")).toBeHidden(); // walled: no way back but the code
+
+  // "Email me a code" rides the real route (its sender is the no-op
+  // default here); the code then "arrives" — issued through the product's
+  // own identity module against the same store, a recorder standing in
+  // for the mailer, so the spec knows the 6 digits without a seam.
+  await page2.fill("#recover-email", "mom@example.com");
+  await page2.click("#recover-send");
+  await expect(page2.locator("#recover-code")).toBeVisible();
+  await expect(page2.locator("#recover-sent")).toBeVisible();
+
+  const { openDb } = await import(
+    pathToFileURL(join(repoRoot, "dist/server/src/db.js")).href
+  );
+  const { createIdentity } = await import(
+    pathToFileURL(join(repoRoot, "dist/server/src/identity.js")).href
+  );
+  const { loadConfig } = await import(
+    pathToFileURL(join(repoRoot, "dist/server/src/config.js")).href
+  );
+  let code = "";
+  const db = openDb(rt.dbPath, rt.baseUrl);
+  try {
+    const identity = createIdentity({
+      db,
+      cfg: loadConfig({}),
+      sendCodeEmail: (_email, mailed) => {
+        code = mailed;
+      },
+    });
+    identity.issueCode("mom@example.com");
+  } finally {
+    db.close();
+  }
+  expect(code).toMatch(/^\d{6}$/);
+
+  // typed right here, on this device (never a magic link — §6.1a)
+  await page2.fill("#recover-code", code);
+  await page2.click("#recover-check");
+
+  // the page navigates to the FRESH link the check returned and the
+  // greeting renders — this device is remembered, the wall is gone
+  await expect(page2.locator("#state-greeting")).toBeVisible({ timeout: 10_000 });
+  await expect(page2.locator("#greeting-title")).toHaveText("Hi Mom. 💜");
+  await expect(page2.locator("#record-video")).toBeVisible();
+  expect(page2.url().startsWith(`${rt.baseUrl}/r/`)).toBe(true);
+  expect(page2.url()).not.toBe(`${rt.baseUrl}/r/${token}`, "the fresh link replaced the old one");
+
+  await device2.close();
 });

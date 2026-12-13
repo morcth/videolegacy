@@ -69,6 +69,21 @@
     }
     button:disabled { opacity: .5; cursor: default; }
 
+    /* §6.1a/§6.2's one typed string: the email + code form matches the
+       buttons' touch targets and type size. */
+    input {
+      font: inherit;
+      font-size: 1.15rem;
+      width: 100%;
+      min-height: 64px;
+      margin: .6rem 0;
+      padding: .8rem 1.25rem;
+      border: 3px solid var(--ink);
+      border-radius: 16px;
+    }
+    input:focus { outline: 4px solid var(--accent-soft); }
+    label { display: block; margin-top: .9rem; }
+
     /* State 2: live preview in a pulsing red border, huge elapsed digits. */
     .frame {
       border: 7px solid var(--accent);
@@ -211,8 +226,31 @@
         <ul id="history-list"></ul>
       </section>
 
-      <!-- Task 8 wires this line's email-code flow; inert until then. -->
-      <p id="lost-link" class="quiet">Lost your link? We can email you a code.</p>
+      <!-- §6.2's quiet line at the bottom of the greeting — Task 8's entry
+           point to the email-code flow (the same wall a second device
+           sees; on the first device and remembered devices it is only
+           ever voluntary). -->
+      <button id="lost-link" class="quiet-button">Lost your link? We can email you a code.</button>
+    </section>
+
+    <!-- §6.1a/§6.2 — the once-per-device email code. This is the wall a
+         second device meets before the greeting, and the form the
+         greeting's "Lost your link?" line opens. No magic link anywhere:
+         the code is typed right here, on this device. -->
+    <section id="state-verify" hidden>
+      <h1>Let's make sure it's you.</h1>
+      <p id="verify-subtitle">We haven't seen this device before.</p>
+      <p>Enter the email Josh has for you, and we'll email you a code.</p>
+      <label for="recover-email">Your email</label>
+      <input id="recover-email" type="email" inputmode="email" autocomplete="email" autocapitalize="none" spellcheck="false">
+      <button id="recover-send" class="primary">Email me a code</button>
+      <p id="recover-sent" class="quiet" hidden>We emailed a code to that address — it can take a couple of minutes.</p>
+      <label for="recover-code" id="recover-code-label" hidden>Type the 6-digit code</label>
+      <input id="recover-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" hidden>
+      <button id="recover-check" class="outline" hidden>Check my code</button>
+      <p id="recover-error" class="quiet" hidden></p>
+      <button id="verify-cancel" class="quiet-button" hidden>Back to my page</button>
+      <p class="quiet">Code didn't arrive? Ask Josh to re-send your link.</p>
     </section>
 
     <!-- §6.2 State 2 — recording. -->

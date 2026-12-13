@@ -46,7 +46,9 @@ export default async function globalSetup() {
   // rides the URL this returns, exactly as the admin flow will hand it out.
   const { openDb } = await import(pathToFileURL(join(repoRoot, "dist/server/src/db.js")).href);
   const db = openDb(dbPath, baseUrl);
-  const person = db.createPerson("Mom");
+  // The email exists so the identity ladder's code emails have somewhere
+  // to go (Task 8's e2e spec drives the wall's email-code flow).
+  const person = db.createPerson("Mom", "mom@example.com");
   const { url } = db.issueToken(person.id);
   db.close();
   const token = url.slice(url.lastIndexOf("/") + 1);
@@ -78,7 +80,13 @@ ${serverLog.join("")}`,
     );
   }
 
-  process.env.VIDEOLEGACY_E2E_RUNTIME = JSON.stringify({ baseUrl, token, dataDir, dbPath });
+  process.env.VIDEOLEGACY_E2E_RUNTIME = JSON.stringify({
+    baseUrl,
+    token,
+    personId: person.id,
+    dataDir,
+    dbPath,
+  });
   console.log(`[e2e] server ${baseUrl} (admin :${adminPort}) — data ${dataDir}, person "Mom", token ${token}`);
 
   return async () => {
