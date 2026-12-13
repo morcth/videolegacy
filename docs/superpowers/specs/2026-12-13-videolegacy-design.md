@@ -91,7 +91,7 @@ backgrounded tabs, weak mobile data, and phones from 2016.
 |---|---|---|
 | C1 | `getUserMedia` requires a secure context (HTTPS or localhost); `navigator.mediaDevices` is `undefined` otherwise (MDN). | Public hostname with valid cert. Family is not on the tailnet → Cloudflare Tunnel. |
 | C2 | Cloudflare-proxied requests (Tunnels are always proxied) cap request bodies at **100 MB on Free/Pro**. | A 10-min take (~112 MB) CANNOT be one request. Uploads must be chunked ≤ ~15 MB. Chunking is a correctness requirement, not an optimization. |
-| C3 | iOS Safari ends/mutes camera capture when the tab hides or the screen locks (WebKit bug 172200 behaviour; still true on iOS 26). Wake Lock exists iOS 16.4+ (standalone fixed 18.4) but never survives app/tab switching. | Interruptions must *end takes and save*, never try to resume capture. Wake lock is best-effort for the happy path — and at the iOS 18+ floor every supported device has it, standalone included. |
+| C3 | **[Amended 2026-12-13, owner ruling — pilot evidence]** On iOS 26/27 Safari, capture CONTINUES through screen locks and backgrounding (pilot take, 2026-12-13: client elapsed clock 64.8 s == media duration 64.8 s, speech in every 10 s window, measured from the take itself) — superseding the earlier claim ("ends/mutes … still true on iOS 26"; WebKit bug 172200 behaviour), which is retained as the model for any device or version that still behaves that way. Wake Lock exists iOS 16.4+ (standalone fixed 18.4) but never survives app/tab switching. | When the platform ends capture, interruptions must *end takes and save*, never try to resume capture — that contract is the FALLBACK. When the platform lets capture continue (observed on the tested versions), the page keeps running with no special handling. Wake lock is best-effort for the happy path — and at the iOS 18+ floor every supported device has it, standalone included. |
 | C4 | MediaRecorder codecs: Safari = MP4/H.264/AAC (only, until 18.4). Chrome 126+ (Jun 2024) records MP4/H.264/AAC **when asked**; default is WebM VP8/VP9+Opus. Firefox: WebM/Opus only. | Request `video/mp4;codecs="avc1,mp4a.40.2"` with `isTypeSupported` fallback to WebM. Transcode becomes a rare fallback path, not the norm. |
 | C5 | Default bitrates: Chrome 2.5 Mbps, Safari 10 Mbps, Firefox 2.5 Mbps. Explicit `videoBitsPerSecond` is honoured (incl. iOS). | Cap at capture: 720p @ 1.5 Mbps + audio 96k. Space is won at record time, not in post. |
 | C6 | Timeslice chunks are not independently playable (only the first carries the WebM init segment / MP4 init data). Chunk sizes are irregular (Safari camera-pause can emit 15× blobs; Chrome-on-Android screen lock emits one huge chunk on unlock). | Server reassembles one continuous file per take; client treats chunks as an ordered byte stream, never as files. Batch POSTs; never trust chunk sizes. |
@@ -417,7 +417,10 @@ which records a delete request and answers plainly — "Josh will take care
 of it. Nothing is deleted by this page." (§6.6). No destructive control
 exists anywhere else in the UI.
 
-If the person's phone interrupts (call, lock, app switch), when they return —
+If the person's phone interrupts and the device ends the capture (call, lock,
+app switch on any device or version that behaves the old way — on the tested
+iOS 26/27 versions locks and app switches usually let recording continue;
+see the §6.7 amendment, 2026-12-13), when they return —
 same tab or a fresh load of their link — they see:
 
 ```
@@ -482,9 +485,10 @@ Wake Lock (16.4+) including standalone mode (fixed in 18.4).
    `finish`, transition to State 3 (interrupted variant).
 7. A 15 s heartbeat while recording lets the server auto-finalize a take
    that has gone **silent for 30 minutes** (dead battery, discarded tab —
-   C3/C6). The backstop is deliberately long: silence also describes an
-   Android screen lock (audio keeps recording, chunks flush on unlock —
-   §6.7) and a mid-take network drop whose queue hasn't hit its cap, and
+   C3/C6). The backstop is deliberately long: silence also describes a
+   screen lock — Android, and iOS on the tested 26/27 versions (audio
+   keeps recording, chunks flush on unlock — §6.7, amended 2026-12-13) —
+   and a mid-take network drop whose queue hasn't hit its cap, and
    both of those must be allowed to *continue*. Thirty minutes only ends
    takes whose owners are truly gone; an arrival email half an hour late
    harms nothing. The client-side queue cap (below), not this backstop, is
@@ -684,7 +688,7 @@ Google Drive — "Family Stories/"
 
 | What happens | What the relative sees | What the data does | What Josh sees |
 |---|---|---|---|
-| Screen locks / tab hides (iOS) | On return: "stopped early — N minutes saved, nothing lost" | Capture ends (C3); queue flushed; take finalized | Arrival email as normal (shorter take) |
+| Screen locks / tab hides (iOS) | **[Amended 2026-12-13, owner ruling]** Normally nothing — capture continues through the lock and backgrounding on the tested versions (iOS 26/27 Safari; source: the 2026-12-13 pilot take — client elapsed clock 64.8 s == media duration 64.8 s, speech in every 10 s window, measured from the take itself). The stop-and-save screen below remains the FALLBACK for any device or version that ends capture instead: on return, "stopped early — N minutes saved, nothing lost" | Capture continues on the tested versions (source as above; C3 amended in kind). Fallback contract unchanged: capture ends → queue flushed → take finalized (never a resume attempt) | Fallback only: arrival email as normal (shorter take) |
 | Screen locks (Android Chrome) | Nothing — audio may keep recording, video resumes on unlock | Take continues; valid file with mixed sections (verified addPipe finding) | — |
 | Phone call / app switch (iOS) | Same as lock | Same | — |
 | Tab discarded by iOS memory pressure; link re-opened | "We saved 4 minutes from earlier" banner + choices | Uploaded bytes were durable server-side; server-side auto-finalize on heartbeat loss (30 min). If the person returns before that, the take is still open; if after, the banner shows the finalized take with its watch link | — |
@@ -910,7 +914,10 @@ the cited sources; MDN/WebKit/Chromium/vendor docs preferred over blogs.
    threads, resumable-recorder project, Cloudflare community/docs.
 
 4. **PARTLY** — iOS stops capture when the tab is backgrounded or the screen
-   locks: ✓ (WebKit bug 172200 behaviour — iOS mutes the video source by
+   locks: ✓ (**superseded for iOS 26/27 by the 2026-12-13 pilot — capture
+   continued through locks and backgrounding; see the §6.7 amendment and
+   C3, amended 2026-12-13**; WebKit bug 172200 behaviour — iOS mutes the
+   video source by
    document visibility; observed still on iOS Safari 26; the mute event
    fires ~0.8 s *before* visibilitychange; reopening after background can
    fail with NotAllowedError). Wake Lock: Safari 16.4+ ✓ (MDN BCD).
