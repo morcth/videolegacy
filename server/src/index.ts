@@ -17,13 +17,24 @@ const { publicServer, adminServer, ingest } = createHttpServer({ db, cfg, dataDi
 // The finalize backstop (spec §6.3): 30 minutes of silence ends only
 // takes whose owners are truly gone. last_seen_at is persisted in
 // SQLite, so the boot sweep backstops a take that went silent before a
-// crash; the interval re-runs it every 60 s for everything else.
+// crash. The 60 s re-sweep interval is registered only after both
+// binds succeed: a failed boot must not leave a timer holding the
+// event loop open — and firing the sweep against a closed db.
 ingest.autoFinalizeStale(cfg.limits.backstopMinutes);
-setInterval(() => ingest.autoFinalizeStale(cfg.limits.backstopMinutes), 60_000);
 
 try {
   await bind(publicServer, cfg.port);
   await bind(adminServer, cfg.adminPort);
+  setInterval(() => {
+    try {
+      ingest.autoFinalizeStale(cfg.limits.backstopMinutes);
+    } catch (err) {
+      // The sweep is idempotent — log and let the next 60 s tick retry.
+      // A sweep error (a throwing pipeline hook, once Task 9 wires one)
+      // must never take the process down.
+      console.error(`backstop sweep failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, 60_000);
   console.log(
     `videolegacy up — public http://localhost:${cfg.port}, admin on ${cfg.adminPort}, db ${cfg.dbPath}`,
   );

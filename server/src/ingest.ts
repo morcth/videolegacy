@@ -211,14 +211,19 @@ class IngestStore implements Ingest {
    * silence is an Android screen lock or a network drop whose queue
    * hasn't hit its cap, and both of those must be allowed to continue).
    * `last_seen_at` is persisted in SQLite, so this reads true across a
-   * restart. A NULL stamp (a raw-seeded row) parses to NaN and never
-   * compares stale — fail-safe against finalizing anything unknown.
+   * restart.
    */
   staleTakes(minutes: number): Take[] {
     const now = this.clock.now();
-    return this.db.listOpenTakes().filter(
-      (take) => now - Date.parse(take.last_seen_at) > minutes * 60_000,
-    );
+    return this.db.listOpenTakes().filter((take) => {
+      // A NULL stamp — a raw-seeded row outside the app's writers — is
+      // never stale: unknown liveness must not finalize anything. (The
+      // NaN fail-safe ruling, typed honestly and explicit in code.)
+      if (take.last_seen_at === null) {
+        return false;
+      }
+      return now - Date.parse(take.last_seen_at) > minutes * 60_000;
+    });
   }
 
   /**

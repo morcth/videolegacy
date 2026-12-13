@@ -141,9 +141,12 @@ export interface TakeRow {
   /**
    * Liveness: the last creation/heartbeat/append, always stamped by the
    * ingest layer's clock (never a SQL default) so staleness is
-   * deterministic. Backfilled from `started_at` for pre-migration rows.
+   * deterministic. Nullable like the column: the migration backfills
+   * pre-migration rows and the ingest layer always writes it, but a
+   * raw-seeded row can read null — consumers must treat null as "never
+   * stale" (the fail-safe), not as a timestamp.
    */
-  last_seen_at: string;
+  last_seen_at: string | null;
   /** Take length in ms from the finish call; null until known. */
   duration: number | null;
 }

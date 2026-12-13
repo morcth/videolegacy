@@ -3,9 +3,12 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { once } from "node:events";
 import http, { type Server } from "node:http";
+import net from "node:net";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { loadConfig } from "../src/config.js";
 import type { Config } from "../src/config.js";
@@ -1714,5 +1717,88 @@ test("a backstopped take answers later appends 410 with {status: finalizing, sav
     assert.equal(res.status, 410);
     assert.deepEqual(res.json(), { status: "finalizing", savedBytes: body.length });
   });
+});
+
+test("a malformed finish body to an unknown take → 400, not 404 (shape before lookup)", async () => {
+  await withServer(async (f) => {
+    const res = await postFinish(f, "0000000000000000", { durationMs: -1, mime: "" });
+    assert.equal(res.status, 400, "the body's shape is validated before the take is looked up");
+    assert.equal(res.body, CANT_FINISH_BODY);
+    assert.equal(res.cacheControl, "no-store");
+    assert.match(res.contentType ?? "", /^text\/plain/);
+  });
+});
+
+test("a NULL last_seen_at (a raw-seeded row) never compares stale — the fail-safe", async () => {
+  await withIngest((f) => {
+    // no lastSeenAt → the column reads NULL: unknown liveness
+    seedTake(f, { id: "nullstamp0000000a", personId: f.person.id, status: "open", startedAt: todayIso() });
+    assert.deepEqual(f.ingest.staleTakes(30).map((t) => t.id), []);
+    assert.equal(f.ingest.autoFinalizeStale(30), 0, "unknown liveness must never finalize anything");
+    assert.equal(f.db.getTake("nullstamp0000000a")?.status, "open");
+  });
+});
+
+test("a failed boot exits promptly and cleanly — no sweep interval left holding the loop open", async () => {
+  // occupy a port so the child's public bind fails
+  const blocker = net.createServer();
+  blocker.listen(0, "127.0.0.1");
+  await once(blocker, "listening");
+  const conflictPort = (blocker.address() as net.AddressInfo).port;
+  // a second ephemeral port, released, for the child's admin bind
+  const probe = net.createServer();
+  probe.listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const adminPort = (probe.address() as net.AddressInfo).port;
+  probe.close();
+
+  const dir = mkdtempSync(join(tmpdir(), "videolegacy-boot-"));
+  const entry = resolve(dirname(fileURLToPath(import.meta.url)), "../src/index.js");
+  const child = spawn(process.execPath, [entry], {
+    env: {
+      ...process.env,
+      PORT: String(conflictPort),
+      ADMIN_PORT: String(adminPort),
+      DATA_DIR: dir,
+      DB_PATH: join(dir, "test.db"),
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  try {
+    const outcome = await new Promise<{ timedOut: boolean; code: number | null; stderr: string }>(
+      (settle) => {
+        let stderr = "";
+        child.stderr.on("data", (chunk: Buffer) => {
+          stderr += chunk.toString("utf8");
+        });
+        child.stdout.resume(); // discard; never let the pipe backpressure
+        const watchdog = setTimeout(() => {
+          settle({ timedOut: true, code: null, stderr });
+          child.kill("SIGKILL");
+        }, 10_000);
+        child.once("exit", (code) => {
+          clearTimeout(watchdog);
+          settle({ timedOut: false, code, stderr });
+        });
+      },
+    );
+    assert.equal(
+      outcome.timedOut,
+      false,
+      "a failed boot must exit promptly — a 60 s sweep interval was left behind",
+    );
+    assert.equal(outcome.code, 1);
+    assert.ok(
+      outcome.stderr.includes("could not start"),
+      `expected the clean failure line, got: ${outcome.stderr}`,
+    );
+    // the sweep must never fire against the closed db (the leak's dirty exit)
+    assert.ok(!outcome.stderr.includes("not open"), `no post-close db error expected: ${outcome.stderr}`);
+    assert.ok(!outcome.stderr.includes("TypeError"), `no uncaught second crash expected: ${outcome.stderr}`);
+  } finally {
+    child.kill("SIGKILL");
+    blocker.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
