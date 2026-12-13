@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { loadConfig } from "../src/config.js";
+import { loadConfig, boolOr } from "../src/config.js";
 
 test("loadConfig returns the spec defaults for an empty env", () => {
   assert.deepEqual(loadConfig({}), {
@@ -59,4 +59,16 @@ test("loadConfig falls back to defaults on unparseable input", () => {
   assert.equal(loadConfig({ TAKE_CAP_MINUTES: "12.5" }).limits.takeCapMinutes, 60);
   assert.equal(loadConfig({ DEVICE_WALL: "FALSE" }).identity.deviceWall, false);
   assert.equal(loadConfig({ DEVICE_WALL: "True" }).identity.deviceWall, true);
+});
+
+test("boolOr is a strict three-way parse that always honors its fallback", () => {
+  assert.equal(boolOr("garbage", false), false);
+  assert.equal(boolOr("TRUE", true), true);
+  assert.equal(boolOr("FALSE", true), false);
+  assert.equal(boolOr("0", true), true);
+  // the rest of the three-way table: trimmed literals, empty, absent
+  assert.equal(boolOr(" false ", false), false);
+  assert.equal(boolOr("true", false), true);
+  assert.equal(boolOr("", false), false);
+  assert.equal(boolOr(undefined, true), true);
 });

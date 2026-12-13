@@ -29,26 +29,33 @@ export interface Config {
   };
 }
 
-function intOr(env: NodeJS.ProcessEnv, key: string, fallback: number): number {
-  const raw = env[key];
+/**
+ * Strict positive-integer parse for env values (ports, byte caps, minutes
+ * are all positive): the whole value must be a positive integer — partial
+ * parses like "8080x", negatives, zero, and fractions all fall back.
+ */
+export function intOr(raw: string | undefined, fallback: number): number {
   if (raw === undefined || raw === "") {
     return fallback;
   }
-  // Strict: the whole value must be a positive integer (ports, byte caps,
-  // and minutes are all positive); partial parses like "8080x", negatives,
-  // zero, and fractions all fall back to the default.
   const n = Number(raw);
   return Number.isInteger(n) && n > 0 ? n : fallback;
 }
 
-function boolOr(env: NodeJS.ProcessEnv, key: string, fallback: boolean): boolean {
-  const raw = env[key];
-  if (raw === undefined || raw === "") {
-    return fallback;
+/**
+ * Strict three-way boolean parse: "true"/"false" (case-insensitive,
+ * trimmed) are honored; anything else — including "0" — keeps the
+ * fallback, so a flag that defaults on fails closed.
+ */
+export function boolOr(raw: string | undefined, fallback: boolean): boolean {
+  const value = raw?.toLowerCase().trim();
+  if (value === "false") {
+    return false;
   }
-  // Only the literal "false" (any case) turns the flag off; anything else
-  // keeps the default.
-  return raw.toLowerCase() !== "false";
+  if (value === "true") {
+    return true;
+  }
+  return fallback;
 }
 
 function strOr(env: NodeJS.ProcessEnv, key: string, fallback: string): string {
@@ -58,19 +65,19 @@ function strOr(env: NodeJS.ProcessEnv, key: string, fallback: string): string {
 
 export function loadConfig(env: NodeJS.ProcessEnv): Config {
   return {
-    port: intOr(env, "PORT", 8080),
-    adminPort: intOr(env, "ADMIN_PORT", 8081),
+    port: intOr(env.PORT, 8080),
+    adminPort: intOr(env.ADMIN_PORT, 8081),
     baseUrl: strOr(env, "BASE_URL", "http://localhost:8080"),
     dbPath: strOr(env, "DB_PATH", "data/videolegacy.db"),
     dataDir: strOr(env, "DATA_DIR", "data"),
     identity: {
-      deviceWall: boolOr(env, "DEVICE_WALL", true),
+      deviceWall: boolOr(env.DEVICE_WALL, true),
     },
     limits: {
-      maxBodyBytes: intOr(env, "MAX_BODY_BYTES", 15_728_640),
-      queueCapBytes: intOr(env, "QUEUE_CAP_BYTES", 30_000_000),
-      takeCapMinutes: intOr(env, "TAKE_CAP_MINUTES", 60),
-      backstopMinutes: intOr(env, "BACKSTOP_MINUTES", 30),
+      maxBodyBytes: intOr(env.MAX_BODY_BYTES, 15_728_640),
+      queueCapBytes: intOr(env.QUEUE_CAP_BYTES, 30_000_000),
+      takeCapMinutes: intOr(env.TAKE_CAP_MINUTES, 60),
+      backstopMinutes: intOr(env.BACKSTOP_MINUTES, 30),
     },
   };
 }
