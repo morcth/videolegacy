@@ -645,8 +645,9 @@ test("empty take: failed + empty-take event, no arrival email, failure email, no
 
 test("probe failure (unreadable bytes): failed + failed-probe event, failure email", async () => {
   await withEnv(async (env) => {
-    const id = env.seedTake({ kind: "video", bytes: 4096 });
-    // nonzero bytes that are not any container — ffprobe exits nonzero
+    // the row via the seeder, the bytes directly: fixed nonzero data that
+    // is not any container — ffprobe exits nonzero on it
+    const id = env.seedTake({ kind: "video" });
     writeFileSync(join(env.dir, "takes", id), Buffer.alloc(4096, 7));
     const { drive } = makeFakeDrive();
     const { arrivals, failures, notify } = makeFakeNotify();
