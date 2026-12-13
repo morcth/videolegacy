@@ -302,6 +302,7 @@ Browser behaviours that no headless test can honestly pin (Android screen-lock c
 | typescript | `^7.0.2` (dev) | npm registry `dist-tags.latest` | 2026-12-13 |
 | playwright | `^1.66.0` (dev) | npm registry `dist-tags.latest` | 2026-12-13 |
 | @types/node | `^26.6.12` (dev) | npm registry `dist-tags.latest` | 2026-12-13 |
+| @types/better-sqlite3 | `^9.6.0` (dev; added at Task 1 — better-sqlite3 ships no TS types, strict mode requires them) | npm registry (resolved at Task 1 install) | 2026-12-13 |
 | SQLite | as bundled by better-sqlite3@13.2.0 (driver compiles its own) | npm registry; engine version queryable via the driver at runtime | 2026-12-13 |
 | ffmpeg | distro version — pinned at Task 13 | Debian package index at Task 13 (pending) | — |
 | rclone | distro or upstream — pinned at Task 13 | rclone.org at Task 13 (pending) | — |
