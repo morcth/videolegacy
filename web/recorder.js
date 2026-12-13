@@ -8,7 +8,8 @@
  *    cadence, interruption copy rules (the "Nothing was lost" rule),
  *    take-cap thresholds (58/60 min), elapsed/history formatting,
  *    byte→minute estimates (durable-bytes truth for the interrupted
- *    screens), and the chunk-POST wrapper (`createChunkPost`). None of
+ *    screens), the queue-cap seam (`queueCapBytes`, e2e-only), and the
+ *    chunk-POST wrapper (`createChunkPost`). None of
  *    them touches the DOM, so Node runs this file unmodified — every one
  *    is unit-tested in web/test/recorder.test.mjs.
  *
@@ -333,6 +334,29 @@ export function parseToken(pathname) {
  */
 export function statusPollDelayMs(attempt) {
   return attempt <= 5 ? 2_000 : 10_000;
+}
+
+/**
+ * The queue cap this page runs with — I1's ~30 MB — with one narrow,
+ * explicit test seam: `window.__E2E_QUEUE_CAP_BYTES`. The e2e suite (and
+ * only the e2e suite — it controls page init via addInitScript, which
+ * runs before any page script evaluates) can set that global to a small
+ * positive number, so the REAL overflow path (§6.7 network-down-over-cap:
+ * onOverflow → the polite stop) runs in seconds at fake-media bitrates
+ * (~40–50 KB/s) instead of the ~12 minutes the production cap needs.
+ * Nothing else is configurable through it, the override is validated (a
+ * positive finite number) so a stray value can never zero or widen the
+ * cap, and production never sets it — a hand-set value in devtools is
+ * self-harm only.
+ *
+ * @param {Window | null} win The page's window (deps-injected in unit tests).
+ * @returns {number} The capBytes to hand the upload queue.
+ */
+export function queueCapBytes(win) {
+  const override = win === null || win === undefined ? undefined : win.__E2E_QUEUE_CAP_BYTES;
+  return typeof override === "number" && Number.isFinite(override) && override > 0
+    ? override
+    : QUEUE_CAP_BYTES;
 }
 
 /**
@@ -894,7 +918,7 @@ export function createRecorderPage(deps = {}) {
       }),
       takeUrl: `/api/takes/${takeId}`,
       maxBatchBytes: MAX_BATCH_BYTES,
-      capBytes: QUEUE_CAP_BYTES,
+      capBytes: queueCapBytes(win), // the e2e seam's one knob (see its JSDoc)
       // §6.7 network-down-over-cap: politely stop and finalize
       onOverflow: () => {
         overflowed = true;

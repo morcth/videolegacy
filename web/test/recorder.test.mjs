@@ -15,6 +15,7 @@ import {
   interruptedCopy,
   parseToken,
   pickMime,
+  queueCapBytes,
   recorderOptions,
   savedLine,
   statusPollDelayMs,
@@ -504,4 +505,24 @@ test("a plain network rejection surfaces as a rejection for the queue's retry pa
     timeoutMs: 1_000,
   });
   await mustReject(post("/x", new Blob(["a"]), { "x-sha256": "1" }));
+});
+
+// ---------------------------------------------------------------------------
+// The e2e queue-cap seam (Task 7): window.__E2E_QUEUE_CAP_BYTES
+// ---------------------------------------------------------------------------
+
+test("the e2e queue-cap seam: a validated override, the I1 default otherwise", () => {
+  const I1_CAP = 30 * 1024 * 1024; // ~30 MB — QUEUE_CAP_BYTES in recorder.js
+  // the e2e suite sets a positive finite number before any page script runs
+  assert.equal(queueCapBytes({ __E2E_QUEUE_CAP_BYTES: 120_000 }), 120_000);
+  assert.equal(queueCapBytes({ __E2E_QUEUE_CAP_BYTES: 1 }), 1);
+  // no window / no override / unusable values: the real cap, never zeroed
+  assert.equal(queueCapBytes(null), I1_CAP);
+  assert.equal(queueCapBytes(undefined), I1_CAP);
+  assert.equal(queueCapBytes({}), I1_CAP);
+  assert.equal(queueCapBytes({ __E2E_QUEUE_CAP_BYTES: 0 }), I1_CAP);
+  assert.equal(queueCapBytes({ __E2E_QUEUE_CAP_BYTES: -5 }), I1_CAP);
+  assert.equal(queueCapBytes({ __E2E_QUEUE_CAP_BYTES: Number.POSITIVE_INFINITY }), I1_CAP);
+  assert.equal(queueCapBytes({ __E2E_QUEUE_CAP_BYTES: Number.NaN }), I1_CAP);
+  assert.equal(queueCapBytes({ __E2E_QUEUE_CAP_BYTES: "120000" }), I1_CAP);
 });

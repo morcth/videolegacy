@@ -1,0 +1,207 @@
+/**
+ * The walking-skeleton e2e — spec §6.3 (capture and upload) and §6.7
+ * (failure modes) against the REAL server, page, and queue on localhost
+ * (a secure context, spec C1). Chromium's fake media provides the camera
+ * and mic; MediaRecorder produces a real container, so ffprobe verifies
+ * the take file the way the Task-9 pipeline will.
+ *
+ * Three specs, per the plan's Task 7:
+ *
+ *  1. full flow — greeting → 3 s recording → stop → chunked PUTs ≤ 15 MB
+ *     (I5) → one intact file under <dataDir>/takes/ (ffprobe: valid
+ *     container, duration ≥ 2 s) → the saved screen;
+ *  2. reload mid-recording → §6.7's tab-discard banner offering the
+ *     still-open take ("We saved N minutes from earlier", bytes > 0);
+ *  3. sustained chunk-route failure → §6.7's overflow path: the queue cap
+ *     (via the page's e2e-only seam, see queueCapBytes in web/recorder.js)
+ *     stops the recording politely — "Your internet paused — we saved N
+ *     minutes" — and the take finalizes with what was uploaded.
+ */
+import { existsSync, statSync } from "node:fs";
+import { join } from "node:path";
+import Database from "better-sqlite3";
+import { test, expect } from "playwright/test";
+import { ffprobe } from "./dev-host-env.mjs";
+
+/** `window.__E2E_QUEUE_CAP_BYTES` — the page's one e2e-only knob. */
+const E2E_QUEUE_CAP_BYTES = 120_000;
+/** I5: request bodies ≤ 15 MB (the server rejects anything over anyway). */
+const MAX_BODY_BYTES = 15_728_640;
+/** Every PUT the upload queue sends: `/api/takes/<id>/chunk?offset=N`. */
+const CHUNK_URL = /\/api\/takes\/([^/]+)\/chunk/;
+
+/** The runtime globalSetup seeded — read inside tests, never at module load. */
+function runtime() {
+  const raw = process.env.VIDEOLEGACY_E2E_RUNTIME;
+  if (raw === undefined) {
+    throw new Error("VIDEOLEGACY_E2E_RUNTIME is not set — global-setup did not run");
+  }
+  return JSON.parse(raw);
+}
+
+function takeIdFromChunkUrl(url) {
+  return new URL(url).pathname.split("/")[3];
+}
+
+/** The take row, straight from the seeded store (read-only connection). */
+function takeRow(dbPath, takeId) {
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    return db.prepare("SELECT id, kind, status, bytes, mime FROM takes WHERE id = ?").get(takeId);
+  } finally {
+    db.close();
+  }
+}
+
+test("full flow: fake camera → chunks ≤ 15 MB → one intact, ffprobe-valid file → Saved", async ({ page }) => {
+  const rt = runtime();
+
+  const chunkSizes = [];
+  let takeId = "";
+  await page.route(CHUNK_URL, async (route) => {
+    takeId = takeIdFromChunkUrl(route.request().url());
+    const body = route.request().postDataBuffer();
+    if (body !== null) {
+      chunkSizes.push(body.byteLength);
+    }
+    await route.continue();
+  });
+
+  await page.goto(`${rt.baseUrl}/r/${rt.token}`);
+  await expect(page.locator("#state-greeting")).toBeVisible();
+  await expect(page.locator("#greeting-title")).toHaveText("Hi Mom. 💜");
+
+  await page.click("#record-video");
+  await expect(page.locator("#state-recording")).toBeVisible();
+  await page.waitForTimeout(3_000); // ~3 s of real capture — the flow's own clock
+  await page.click("#stop-button");
+
+  // "Saved" shows the moment the take is durable server-side — and the
+  // page only renders it after flush() acked every chunk, so the file on
+  // disk is complete by the time this passes.
+  await expect(page.locator("#state-saved")).toBeVisible();
+  await expect(page.locator("#saved-title")).toHaveText("✔ Saved, Mom.");
+  await expect(page.locator("#saved-line")).toHaveText("Less than a minute of story is safe.");
+
+  // I5: chunk PUTs happened and every body was within the ceiling
+  expect(chunkSizes.length).toBeGreaterThan(0);
+  for (const size of chunkSizes) {
+    expect(size, "chunk request body exceeds I5's 15 MB ceiling").toBeLessThanOrEqual(MAX_BODY_BYTES);
+  }
+
+  // the take file exists under <dataDir>/takes/ and is intact
+  expect(takeId).not.toBe("");
+  const takeFile = join(rt.dataDir, "takes", takeId);
+  expect(existsSync(takeFile), `take file ${takeFile} is missing`).toBe(true);
+  const fileSize = statSync(takeFile).size;
+  expect(fileSize).toBeGreaterThan(0);
+
+  // server bookkeeping matches the file: row bytes == file bytes, the
+  // finish flipped the take to finalizing, the reported mime is the
+  // page's probed ladder rung
+  const row = takeRow(rt.dbPath, takeId);
+  expect(row.bytes, "row.bytes must equal the file's size on disk").toBe(fileSize);
+  expect(row.status).toBe("finalizing");
+  expect(row.mime).toMatch(/^video\//);
+
+  // ffprobe (the server's own verifier — §6.3 order 2): a valid container
+  // carrying at least 2 s of story
+  const probe = ffprobe([
+    "-v", "error",
+    "-show_entries", "format=duration,format_name",
+    "-of", "json",
+    takeFile,
+  ]);
+  expect(probe.status, `ffprobe stderr: ${probe.stderr}`).toBe(0);
+  const format = JSON.parse(probe.stdout).format;
+  expect(Number(format.duration)).toBeGreaterThanOrEqual(2);
+  expect(String(format.format_name)).toMatch(/mp4|mov|webm|matroska/);
+});
+
+test("reload mid-recording → the open-take banner offers what was saved (§6.7 tab-discard)", async ({ page }) => {
+  const rt = runtime();
+
+  await page.goto(`${rt.baseUrl}/r/${rt.token}`);
+  await expect(page.locator("#greeting-title")).toHaveText("Hi Mom. 💜");
+  await page.click("#record-video");
+  await expect(page.locator("#state-recording")).toBeVisible();
+
+  // wait until the server truly holds bytes (the first chunk's 200), not
+  // a wall-clock guess
+  await page.waitForResponse(
+    (res) => CHUNK_URL.test(res.url()) && res.status() === 200,
+    { timeout: 15_000 },
+  );
+
+  // §6.7's banner serves deaths whose finish never lands. A literal
+  // healthy reload does NOT leave an open take: the pagehide path's
+  // keepalive finish (§6.3 order 6) fires and lands — verified while
+  // writing this spec: it even bypasses page-level route interception,
+  // so the test cannot block it per-page. The deterministic death that
+  // leaves the take open is the network-down discard (§6.7's network-
+  // drop row): the context goes offline at the moment the page dies —
+  // context-level offline emulation blocks the keepalive too — then the
+  // network returns and the link is re-opened.
+  await page.context().setOffline(true);
+  await page.close();
+  await page.context().setOffline(false);
+  const page2 = await page.context().newPage();
+  await page2.goto(`${rt.baseUrl}/r/${rt.token}`);
+
+  await expect(page2.locator("#open-take-banner")).toBeVisible();
+  await expect(page2.locator("#banner-line")).toHaveText("We saved less than a minute from earlier.");
+  // §6.2's one-primary rule: while the banner decides, no record buttons
+  await expect(page2.locator("#record-video")).toBeHidden();
+
+  // server truth: the take is still open with durable bytes
+  const person = await (await fetch(`${rt.baseUrl}/api/person?token=${rt.token}`)).json();
+  expect(person.openTake).not.toBeNull();
+  expect(person.openTake.bytes).toBeGreaterThan(0);
+
+  // "Keep it" finishes the open take now → the saved screen
+  await page2.click("#banner-keep");
+  await expect(page2.locator("#state-saved")).toBeVisible();
+  await expect(page2.locator("#saved-title")).toHaveText("✔ Saved, Mom.");
+});
+
+test("sustained chunk failure stops politely at the queue cap (§6.7 network down > cap)", async ({ page }) => {
+  const rt = runtime();
+
+  // The page's e2e-only cap seam: the real 30 MB cap needs ~12 minutes at
+  // fake-media bitrates (~40–50 KB/s); 120 KB crosses it in a few seconds
+  // — the REAL overflow path (onOverflow → polite stop), just sooner.
+  await page.addInitScript(`window.__E2E_QUEUE_CAP_BYTES = ${E2E_QUEUE_CAP_BYTES};`);
+
+  // The network is down for every chunk PUT, sustained: the plan's 10 s
+  // window is the outage that must reach the cap; with the seam the cap
+  // is reached well inside it, and the outage simply persists.
+  let takeId = "";
+  await page.route(CHUNK_URL, (route) => {
+    takeId = takeIdFromChunkUrl(route.request().url());
+    return route.abort();
+  });
+
+  await page.goto(`${rt.baseUrl}/r/${rt.token}`);
+  await page.click("#record-video");
+  await expect(page.locator("#state-recording")).toBeVisible();
+
+  // the polite stop: §6.7's overflow copy
+  await expect(page.locator("#state-interrupted")).toBeVisible({ timeout: 20_000 });
+  await expect(page.locator("#interrupted-title")).toHaveText("Your internet paused");
+  await expect(page.locator("#interrupted-line")).toHaveText("We saved less than a minute.");
+  // bytes were dropped by the cap — "Nothing was lost" must NOT appear
+  await expect(page.locator("#nothing-lost")).toBeHidden();
+
+  // §6.7's data column: "take finalized with what's uploaded" (here:
+  // nothing was acked) — the page's background finish after the stop
+  expect(takeId).not.toBe("");
+  await expect
+    .poll(
+      async () => {
+        const res = await fetch(`${rt.baseUrl}/api/takes/${takeId}`);
+        return (await res.json()).status;
+      },
+      { timeout: 10_000 },
+    )
+    .toBe("finalizing");
+});
