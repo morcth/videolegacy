@@ -137,7 +137,11 @@ async function handlePublicRequest(
 
     const token = requestToken(url);
     if (!limiter.allow(rateKey(deps.db, token, clientIp(req)))) {
-      res.writeHead(429, { "content-type": "text/plain; charset=utf-8" });
+      const headers: Record<string, string> = { "content-type": "text/plain; charset=utf-8" };
+      if (isApiPath(url.pathname)) {
+        headers["cache-control"] = "no-store";
+      }
+      res.writeHead(429, headers);
       res.end(TOO_MANY_BODY);
       return;
     }
@@ -146,9 +150,9 @@ async function handlePublicRequest(
     if (route === null) {
       // GETs that match no route fall through to the statics in web/.
       if (req.method === "GET") {
-        serveStatic(url.pathname, res);
+        serveStatic(url.pathname, res, isApiPath(url.pathname));
       } else {
-        plainNotFound(res);
+        plainNotFound(res, isApiPath(url.pathname));
       }
       return;
     }
@@ -231,7 +235,7 @@ function servePersonApi(deps: HttpDeps, req: IncomingMessage, res: ServerRespons
   const token = url.searchParams.get("token");
   const resolved = token === null ? null : deps.db.lookupToken(token);
   if (resolved === null || !("person" in resolved)) {
-    plainNotFound(res);
+    plainNotFound(res, isApiPath(url.pathname));
     return;
   }
   const history = deps.db.listTakesForPerson(resolved.person.id).map(toTakeSummary);
@@ -258,30 +262,48 @@ function toTakeSummary(row: TakeRow): TakeSummary {
 
 /**
  * Serve a file from web/ at the URL's path, Content-Type by extension.
- * No cache headers: the brief pins no-store for API routes only. The
- * resolve+startsWith check keeps requests inside web/ even if a path
- * ever survived URL normalization.
+ * No cache headers: no-store is for API routes only — `noStore` is set by
+ * callers whose request URL is under /api/. The resolve+startsWith check
+ * keeps requests inside web/ even if a path ever survived URL
+ * normalization.
  */
-function serveStatic(pathname: string, res: ServerResponse): void {
+function serveStatic(pathname: string, res: ServerResponse, noStore = false): void {
   const target = resolve(WEB_ROOT, `.${pathname}`);
   if (!target.startsWith(WEB_ROOT + sep)) {
-    plainNotFound(res);
+    plainNotFound(res, noStore);
     return;
   }
   let body: Buffer;
   try {
     body = readFileSync(target);
-  } catch {
-    plainNotFound(res);
+  } catch (err) {
+    const code = err instanceof Error ? (err as NodeJS.ErrnoException).code : undefined;
+    // A missing static is routine; a broken shell — or any read failure
+    // that is not ENOENT (EISDIR, permissions) — is a deploy problem the
+    // operator needs on the record: valid tokens would otherwise 404
+    // silently behind an unreadable index.html.
+    if (pathname === "/index.html" || code !== "ENOENT") {
+      console.error(`static read failed: ${target} (${code ?? "unknown"})`);
+    }
+    plainNotFound(res, noStore);
     return;
   }
   res.writeHead(200, { "content-type": CONTENT_TYPES[extname(target)] ?? "application/octet-stream" });
   res.end(body);
 }
 
-function plainNotFound(res: ServerResponse): void {
-  res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+function plainNotFound(res: ServerResponse, noStore = false): void {
+  const headers: Record<string, string> = { "content-type": "text/plain; charset=utf-8" };
+  if (noStore) {
+    headers["cache-control"] = "no-store";
+  }
+  res.writeHead(404, headers);
   res.end(NOT_FOUND_BODY);
+}
+
+/** API routes carry `no-store` — 200s, 404s, and 429s alike; pages and statics never do. */
+function isApiPath(pathname: string): boolean {
+  return pathname.startsWith("/api/");
 }
 
 /**

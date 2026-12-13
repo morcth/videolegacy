@@ -264,7 +264,7 @@ test("the person API returns an empty history for a person with no takes", async
   });
 });
 
-test("the person API 404s plainly for bad, missing, and empty tokens", async () => {
+test("the person API 404s plainly for bad, missing, empty, and mistyped tokens", async () => {
   await withServer(async (f) => {
     for (const url of [
       `${f.publicUrl}/api/person?token=no-such-token-0000000000`,
@@ -274,10 +274,24 @@ test("the person API 404s plainly for bad, missing, and empty tokens", async () 
       const res = await get(url);
       assert.equal(res.status, 404, `expected 404 for ${url}`);
       assert.ok(res.body.includes("ask Josh"), `plain-language body expected: ${res.body}`);
+      // API 404s are no-store, like the API's 200s
+      assert.equal(res.cacheControl, "no-store", `expected no-store for ${url}`);
     }
+    // a valid slug with a wrong tail — indistinguishable from a full unknown
+    const tail = f.token.slice(f.person.slug.length + 1);
+    const mistyped = await get(`${f.publicUrl}/api/person?token=${f.person.slug}-${wrongTailFor(tail)}`);
+    assert.equal(mistyped.status, 404);
+    assert.equal(mistyped.cacheControl, "no-store");
+    const unknown = await get(`${f.publicUrl}/api/person?token=no-such-token-0000000000`);
+    assert.equal(
+      mistyped.body,
+      unknown.body,
+      "mistyped must not be distinguishable from unknown at the API",
+    );
     // only GET is routed; other methods are a 404, not a route match
     const post = await fetch(`${f.publicUrl}/api/person?token=${f.token}`, { method: "POST" });
     assert.equal(post.status, 404);
+    assert.equal(post.headers.get("cache-control"), "no-store");
     await post.text();
   });
 });
@@ -300,6 +314,7 @@ test("61 rapid requests with a valid token → exactly one 429 with the plain-la
     let allowed = 0;
     let limited = 0;
     let limitedBody = "";
+    let limitedCacheControl: string | null = "";
     for (let i = 0; i < 61; i++) {
       const res = await get(`${f.publicUrl}/api/person?token=${f.token}`);
       if (res.status === 200) {
@@ -307,6 +322,7 @@ test("61 rapid requests with a valid token → exactly one 429 with the plain-la
       } else if (res.status === 429) {
         limited++;
         limitedBody = res.body;
+        limitedCacheControl = res.cacheControl;
       } else {
         assert.fail(`unexpected status ${res.status} on request ${i}`);
       }
@@ -314,6 +330,29 @@ test("61 rapid requests with a valid token → exactly one 429 with the plain-la
     assert.equal(allowed, 60);
     assert.equal(limited, 1);
     assert.equal(limitedBody, TOO_MANY_BODY);
+    // the 429 came from an /api/ URL — no-store, like every API response
+    assert.equal(limitedCacheControl, "no-store");
+  });
+});
+
+test("a rate-limited /r/ page request 429s with no cache header — no-store is for API routes only", async () => {
+  await withServer(async (f) => {
+    let limited = 0;
+    let cacheControl: string | null = "";
+    for (let i = 0; i < 61; i++) {
+      const res = await get(`${f.publicUrl}/r/${f.token}`);
+      if (res.status === 200) {
+        continue;
+      }
+      if (res.status === 429) {
+        limited++;
+        cacheControl = res.cacheControl;
+      } else {
+        assert.fail(`unexpected status ${res.status} on request ${i}`);
+      }
+    }
+    assert.equal(limited, 1);
+    assert.equal(cacheControl, null);
   });
 });
 
