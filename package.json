@@ -10,7 +10,7 @@
   "scripts": {
     "build": "tsc",
     "start": "node dist/server/src/index.js",
-    "test": "node --test dist/server/test/"
+    "test": "node --test dist/server/test/ web/test/"
   },
   "dependencies": {
     "better-sqlite3": "^13.2.0",
