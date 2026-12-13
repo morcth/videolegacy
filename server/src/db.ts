@@ -207,10 +207,13 @@ export class Db {
 
   /**
    * Resolve a presented `slug-tail` token:
-   *  - exact hash match on an active token → the person;
+   *  - exact hash match on an active token → the person, unless the person
+   *    is revoked — dead is dead: person-revocation and token-deactivation
+   *    deny indistinguishably;
    *  - the slug has an active token but the full token was never issued
    *    (or was rotated/revoked away) → `{ mistyped: true }` — the
-   *    "looks mistyped" hint that reveals nothing;
+   *    "looks mistyped" hint, shown only while a live token holds the
+   *    slug, so it never reveals revocation state;
    *  - anything else → null.
    */
   lookupToken(token: string): { person: Person } | { mistyped: true } | null {
@@ -222,14 +225,18 @@ export class Db {
       const row = this.stmt.getPerson.get(active.person_id) as
         | PersonRow
         | undefined;
-      return row === undefined ? null : { person: toPerson(row) };
+      if (row === undefined || row.revoked !== 0) {
+        return null;
+      }
+      return { person: toPerson(row) };
     }
     // Previously issued but no longer active (rotated or revoked): the
     // token is dead, not mistyped.
     if (this.stmt.getAnyTokenByHash.get(hash) !== undefined) {
       return null;
     }
-    const slug = token.slice(0, token.lastIndexOf("-"));
+    const i = token.lastIndexOf("-");
+    const slug = i === -1 ? "" : token.slice(0, i);
     if (slug !== "" && this.stmt.getActiveTokenBySlug.get(slug) !== undefined) {
       return { mistyped: true };
     }

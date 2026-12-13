@@ -34,8 +34,11 @@ function intOr(env: NodeJS.ProcessEnv, key: string, fallback: number): number {
   if (raw === undefined || raw === "") {
     return fallback;
   }
-  const n = Number.parseInt(raw, 10);
-  return Number.isFinite(n) ? n : fallback;
+  // Strict: the whole value must be a positive integer (ports, byte caps,
+  // and minutes are all positive); partial parses like "8080x", negatives,
+  // zero, and fractions all fall back to the default.
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
 }
 
 function boolOr(env: NodeJS.ProcessEnv, key: string, fallback: boolean): boolean {
@@ -43,7 +46,9 @@ function boolOr(env: NodeJS.ProcessEnv, key: string, fallback: boolean): boolean
   if (raw === undefined || raw === "") {
     return fallback;
   }
-  return !(raw === "false" || raw === "0");
+  // Only the literal "false" (any case) turns the flag off; anything else
+  // keeps the default.
+  return raw.toLowerCase() !== "false";
 }
 
 function strOr(env: NodeJS.ProcessEnv, key: string, fallback: string): string {

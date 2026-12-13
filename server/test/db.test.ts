@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { openDb } from "../src/db.js";
 import type { Db, Person } from "../src/db.js";
 import { hashToken } from "../src/tokens.js";
+import Database from "better-sqlite3";
 
 const BASE_URL = "http://localhost:9999";
 const ALPHABET = "023456789abcdefghjkmnpqrstuvwxyz";
@@ -108,6 +109,50 @@ test("correct slug with a wrong tail is mistyped; unknown slug is null", async (
     const mistyped = `${person.slug}-${wrongTailFor(tail)}`;
     assert.deepEqual(f.db.lookupToken(mistyped), { mistyped: true });
     assert.deepEqual(f.db.lookupToken("no-such-slug-aaaaaaaaaaaa"), null);
+  });
+});
+
+test("a token with no hyphen is null, never mistyped", async () => {
+  await withDb((f) => {
+    // slug "mo" is live: a buggy no-hyphen parse would probe slug "mo"
+    // (token minus its last char) and answer mistyped.
+    const person = f.db.createPerson("Mo");
+    f.db.issueToken(person.id);
+    assert.equal(person.slug, "mo");
+    assert.deepEqual(f.db.lookupToken("mom"), null);
+    assert.deepEqual(f.db.lookupToken("mo"), null);
+  });
+});
+
+test("wrong tail against a fully revoked slug is null — mistyped requires an active slug", async () => {
+  await withDb((f) => {
+    const person = f.db.createPerson("Revoked Slug");
+    const { url } = f.db.issueToken(person.id);
+    const token = tokenFromUrl(url);
+    const tail = token.slice(person.slug.length + 1);
+    f.db.revokeToken(person.id);
+
+    // Pinned semantics: the hint never reveals revocation state — a dead
+    // slug is indistinguishable from an unknown one.
+    assert.deepEqual(f.db.lookupToken(`${person.slug}-${wrongTailFor(tail)}`), null);
+  });
+});
+
+test("a revoked person's active token is null — dead is dead", async () => {
+  await withDb((f) => {
+    const person = f.db.createPerson("Revoked Person");
+    const { url } = f.db.issueToken(person.id);
+    const token = tokenFromUrl(url);
+    assert.equal(expectPerson(f.db.lookupToken(token)).id, person.id);
+
+    // The admin task later sets this flag; flip it directly here.
+    const raw = new Database(f.path);
+    try {
+      raw.prepare("UPDATE people SET revoked = 1 WHERE id = ?").run(person.id);
+    } finally {
+      raw.close();
+    }
+    assert.deepEqual(f.db.lookupToken(token), null);
   });
 });
 

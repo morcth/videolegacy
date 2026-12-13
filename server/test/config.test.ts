@@ -52,5 +52,11 @@ test("loadConfig reads every value from env", () => {
 
 test("loadConfig falls back to defaults on unparseable input", () => {
   assert.equal(loadConfig({ PORT: "not-a-number" }).port, 8080);
-  assert.equal(loadConfig({ DEVICE_WALL: "true" }).identity.deviceWall, true);
+  assert.equal(loadConfig({ PORT: "8080x" }).port, 8080);
+  assert.equal(loadConfig({ PORT: "9090x" }).port, 8080);
+  assert.equal(loadConfig({ PORT: "-5" }).port, 8080);
+  assert.equal(loadConfig({ PORT: "0" }).port, 8080);
+  assert.equal(loadConfig({ TAKE_CAP_MINUTES: "12.5" }).limits.takeCapMinutes, 60);
+  assert.equal(loadConfig({ DEVICE_WALL: "FALSE" }).identity.deviceWall, false);
+  assert.equal(loadConfig({ DEVICE_WALL: "True" }).identity.deviceWall, true);
 });
