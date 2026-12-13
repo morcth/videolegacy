@@ -5,7 +5,7 @@
  * and mic; MediaRecorder produces a real container, so ffprobe verifies
  * the take file the way the Task-9 pipeline will.
  *
- * Three specs, per the plan's Task 7:
+ * Five specs — the plan's Task 7 three, plus the two pilot findings:
  *
  *  1. full flow — greeting → 3 s recording → stop → chunked PUTs ≤ 15 MB
  *     (I5) → one intact file under <dataDir>/takes/ (ffprobe: valid
@@ -15,7 +15,15 @@
  *  3. sustained chunk-route failure → §6.7's overflow path: the queue cap
  *     (via the page's e2e-only seam, see queueCapBytes in web/recorder.js)
  *     stops the recording politely — "Your internet paused — we saved N
- *     minutes" — and the take finalizes with what was uploaded.
+ *     minutes" — and the take finalizes with what was uploaded;
+ *  4. portrait viewport (the pilot's layout finding) — §6.2 "the person's
+ *     own face large": in portrait the preview fills the available
+ *     height, the recording state is vertically centered, and the stop
+ *     button stays on-screen (no dead bottom space);
+ *  5. voice-after-voice (the pilot's waveform finding) — the second voice
+ *     take's waveform canvas keeps drawing: one running AudioContext for
+ *     the page (the read-only __E2E_WAVEFORM probe) and live canvas
+ *     snapshots that differ.
  */
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -223,4 +231,101 @@ test("sustained chunk failure stops politely at the queue cap (§6.7 network dow
       { timeout: 10_000 },
     )
     .toBe("finalizing");
+});
+
+test("portrait: the preview dominates the recording state — centered, no dead space (pilot finding)", async ({ page }) => {
+  const rt = runtime();
+
+  // the pilot's phone in portrait (iPhone-class viewport)
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${rt.baseUrl}/r/${rt.token}`);
+  await page.click("#record-video");
+  await expect(page.locator("#state-recording")).toBeVisible();
+  // let the first preview frame and layout settle
+  await page.waitForTimeout(300);
+
+  const viewportHeight = 844;
+  const preview = await page.locator("#preview").boundingBox();
+  expect(preview).not.toBeNull();
+  // §6.2 "the person's own face large": in portrait the preview fills
+  // the available height instead of a small 16:9 letterbox
+  expect(preview.height / viewportHeight).toBeGreaterThanOrEqual(0.45);
+  // "this should all be centered": the preview's midline sits in the
+  // middle band of the screen
+  const midline = (preview.y + preview.height / 2) / viewportHeight;
+  expect(midline).toBeGreaterThan(0.3);
+  expect(midline).toBeLessThan(0.7);
+  // "a big blank space at the bottom" is gone: the stop button is on-screen
+  const stop = await page.locator("#stop-button").boundingBox();
+  expect(stop.y + stop.height).toBeLessThanOrEqual(viewportHeight);
+
+  // leave the take concluded so the next spec starts from a clean greeting
+  await page.click("#stop-button");
+  await expect(page.locator("#state-saved")).toBeVisible();
+});
+
+test("voice after voice: the waveform stays live on the second take (pilot finding)", async ({ page }) => {
+  const rt = runtime();
+
+  // opt in to the page's read-only waveform probe (see wireWaveformProbe
+  // in web/recorder.js — same e2e-seam pattern as __E2E_QUEUE_CAP_BYTES)
+  await page.addInitScript("window.__E2E_WAVEFORM_PROBE = true;");
+  await page.goto(`${rt.baseUrl}/r/${rt.token}`);
+  await expect(page.locator("#greeting-title")).toHaveText("Hi Mom. 💜");
+
+  const canvas = page.locator("#waveform");
+  const snapshot = () =>
+    page.evaluate(() => document.getElementById("waveform").toDataURL());
+
+  const startVoice = async () => {
+    await page.click("#record-voice");
+    await expect(page.locator("#state-recording")).toBeVisible();
+    await expect(canvas).toBeVisible();
+    // capture is live — the page's own clock (the existing specs' gate)
+    await expect
+      .poll(
+        async () => {
+          const text = await page.locator("#elapsed").textContent();
+          const [minutes, seconds] = (text ?? "").split(":").map(Number);
+          if (!Number.isFinite(minutes) || !Number.isFinite(seconds)) {
+            return 0;
+          }
+          return minutes * 60 + seconds;
+        },
+        { timeout: 15_000 },
+      )
+      .toBeGreaterThanOrEqual(2);
+  };
+  const stopToSaved = async () => {
+    await page.click("#stop-button");
+    await expect(page.locator("#state-saved")).toBeVisible();
+  };
+
+  // take 1 — the pilot's baseline: the FIRST voice take's wave moves
+  await startVoice();
+  const first = await snapshot();
+  await page.waitForTimeout(400);
+  expect(await snapshot(), "take 1's waveform must draw").not.toBe(first);
+  await stopToSaved();
+
+  // take 2 — voice-after-voice, the pilot's dead-line case
+  await page.click("#record-another");
+  await expect(page.locator("#state-greeting")).toBeVisible();
+  await startVoice();
+
+  // the mechanism pin: ONE AudioContext for the page — alive and running
+  // on the second take (not closed per take and re-created, the path that
+  // hands back a suspended context on Android Chrome), with this take's
+  // source wired into it
+  const probe = await page.evaluate(() => window.__E2E_WAVEFORM?.());
+  expect(probe).toEqual({ contextState: "running", drawing: true });
+
+  // the observable pin: the second take's wave moves too — two snapshots
+  // a few hundred ms apart differ (a frozen/suspended analyser redraws
+  // the identical flat line)
+  const second = await snapshot();
+  await page.waitForTimeout(400);
+  expect(await snapshot(), "take 2's waveform must draw after a first voice take").not.toBe(second);
+
+  await stopToSaved();
 });

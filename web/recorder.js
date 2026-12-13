@@ -598,7 +598,10 @@ export function createRecorderPage(deps = {}) {
   let heartbeatTimer = null;
   let elapsedTimer = null;
   let wakeSentinel = null;
+  /** The page's ONE display-only AudioContext — reused across voice takes (see startWaveform). */
   let audioCtx = null;
+  /** This take's mic tap into the AudioContext; disconnected at stop. */
+  let waveformSource = null;
   let rafId = 0;
 
   /** The runtime mime probe — bound to the page's MediaRecorder. */
@@ -1095,19 +1098,49 @@ export function createRecorderPage(deps = {}) {
 
   // -- voice waveform ---------------------------------------------------------
 
+  /**
+   * §6.2: voice is State 2 with a waveform and no preview — an
+   * AnalyserNode over the mic, drawn to a canvas. The AudioContext is
+   * the page's ONE, created lazily and REUSED across takes: the pilot's
+   * Android finding was the voice-after-voice dead line — the second
+   * voice take is the only flow that closed a context and re-created
+   * one, and Android Chrome hands the re-created context back in
+   * "suspended" state (a suspended context's analyser buffer freezes at
+   * its initial all-zero line — the flat, unmoving line the owner saw,
+   * while MediaRecorder taps the raw stream and capture is unaffected:
+   * the pilot's dead-line take contains clear speech). One long-lived,
+   * display-only context never walks the close→re-create path, and
+   * `resume()` covers a context that arrives (or returns from a
+   * background suspension) suspended. The per-take source is
+   * disconnected at stop; the draw loop's lifetime is THIS take's
+   * wiring (captured in its closure), not the shared page state.
+   *
+   * @param {MediaStream} localStream
+   */
   function startWaveform(localStream) {
     if (AudioContextCtor === null || AudioContextCtor === undefined) return;
     try {
-      audioCtx = new AudioContextCtor();
+      if (audioCtx === null || audioCtx.state === "closed") {
+        audioCtx = new AudioContextCtor();
+      }
+      // Autoplay policy can deliver a suspended context (creation happens
+      // after the getUserMedia/POST awaits, detached from the click's
+      // task); resume() is a no-op on a running context.
+      if (audioCtx.state === "suspended") {
+        void audioCtx.resume().catch(() => {});
+      }
       const source = audioCtx.createMediaStreamSource(localStream);
       const analyser = audioCtx.createAnalyser();
       analyser.fftSize = 512;
       source.connect(analyser);
+      waveformSource = source;
       const bins = new Uint8Array(analyser.fftSize);
       const canvas = el("waveform");
       const ctx2d = canvas.getContext("2d");
       const draw = () => {
-        if (audioCtx === null) return;
+        // this loop serves THIS take's source: stopWaveform (or a newer
+        // take) replaces it and the loop dies with its own wiring
+        if (waveformSource !== source || audioCtx === null) return;
         analyser.getByteTimeDomainData(bins);
         const w = canvas.width;
         const h = canvas.height;
@@ -1131,19 +1164,44 @@ export function createRecorderPage(deps = {}) {
     }
   }
 
+  /**
+   * Stop the visualization: kill the draw loop and disconnect this
+   * take's mic tap. The AudioContext itself STAYS (reused by the next
+   * voice take — closing per take was the pilot bug's trigger; an idle
+   * running context costs nothing).
+   */
   function stopWaveform() {
     if (rafId !== 0) {
       cancelAnimationFrame(rafId);
       rafId = 0;
     }
-    if (audioCtx !== null) {
+    if (waveformSource !== null) {
       try {
-        void audioCtx.close();
+        waveformSource.disconnect();
       } catch {
-        // closing an already-closed context is fine
+        // already disconnected
       }
-      audioCtx = null;
+      waveformSource = null;
     }
+  }
+
+  /**
+   * e2e-only, READ-ONLY waveform probe — the voice-after-voice spec's
+   * mechanism pin (the same seam pattern as `__E2E_QUEUE_CAP_BYTES`,
+   * Task 7). The e2e suite opts in via `window.__E2E_WAVEFORM_PROBE =
+   * true` (addInitScript, before any page script runs); the page then
+   * publishes one getter exposing the waveform wiring's live state: the
+   * shared context's AudioContextState and whether a take's source is
+   * wired. No knobs — production never sets the flag, so nothing is
+   * published; a devtools user who sets it learns only what the canvas
+   * already shows.
+   */
+  function wireWaveformProbe() {
+    if (win === null || win.__E2E_WAVEFORM_PROBE !== true) return;
+    win.__E2E_WAVEFORM = () => ({
+      contextState: audioCtx === null ? "none" : audioCtx.state,
+      drawing: waveformSource !== null,
+    });
   }
 
   // -- concluding a take ------------------------------------------------------
@@ -1428,6 +1486,7 @@ export function createRecorderPage(deps = {}) {
   /** Entry point — reads the token from the URL, probes the floor, loads the person. */
   async function boot() {
     wireStaticButtons();
+    wireWaveformProbe();
     win.addEventListener("pagehide", onPageHide);
     win.addEventListener("pageshow", onPageShow);
     doc.addEventListener("visibilitychange", onVisibilityChange);
