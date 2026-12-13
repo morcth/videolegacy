@@ -49,10 +49,12 @@ backgrounded tabs, weak mobile data, and phones from 2016.
    confirmation screen and the person's own page link to it. **Zero
    hosting** — Drive's player, Drive's bandwidth (decided 2026-12-13,
    superseding the earlier "Drive only, no playback at all" answer).
-8. Lost-link recovery via a 6-digit email code **typed on the recording
-   device** — never a magic link (§6.1a). Capture itself stays
-   possession-only: no passwords, no accounts, no SMS, no third-party auth
-   vendor.
+8. Identity: a `slug-tail` bearer link — readable slug + 60-bit
+   unguessable tail — plus **once-per-device email verification with
+   first-device grace and a ~1-year sliding remembered device** (not 90
+   days: twice-a-year recorders are the expected pattern), so recording
+   stays one tap (§6.1a). No passwords, no accounts, no SMS, no
+   third-party auth vendor below the written v2 triggers.
 
 **Non-goals (v1)**
 
@@ -139,9 +141,14 @@ here is a family-owned archive. Rejected.
 - Each person: `{name, email?, token, created, revoked?}` in SQLite
   (email is optional — a person without one recovers via the Josh channel,
   §6.1a).
-- Link: `https://stories.example.com/r/<token>`, token = 128-bit random,
-  base62 (~22 chars). Unguessable; stored hashed (sha256) so a DB leak does
-  not leak links; revocation is instant; reissue invalidates the old token.
+- Link: `https://stories.example.com/r/grandma-k7x2m9q4tb3n` — a
+  `slug-tail` token: readable slug (UX only, zero security value,
+  collisions allowed) + 12 characters from a 32-symbol unambiguous
+  alphabet (no 0/O, 1/l/I) = 60 bits of entropy. Unguessable without
+  leaning on the rate limiter; stored hashed (sha256) so a DB leak leaks
+  no links; revocation is instant; rotation keeps the slug, mints a fresh
+  tail, and enforces one active token per person. Shape and rationale:
+  §6.1a.
 - No login of any kind for relatives. Rate limits per token (60 req/min,
   20 takes/day, 2 GB/day) blunt brute force and runaway tabs.
 - Links never expire until revoked — a bookmark from 2027 must still work.
@@ -152,88 +159,156 @@ here is a family-owned archive. Rejected.
   (builder-check hardening, my call 2026-12-13): `GET /api/takes/:id`
   hands out the watch URL, so a guessable id leaks a recording.
 
-### 6.1a — Identity, verification, and recovery (owner request, 2026-12-13)
+### 6.1a — Identity, verification, and recovery (owner requests, 2026-12-13)
 
-**The request:** magic-link or OTP auth against email or SMS, "so we know
-it is actually them, and so their page can show their own video links,"
-instead of — or in addition to — a printed card/QR carrying the link.
+**The requests.** (1) Magic-link or OTP auth against email or SMS, "so we
+know it is actually them, and so their page can show their own video
+links." (2) Follow-up: the link is a bearer credential and must not be a
+long number — cover token shape, the forwarding problem, and a
+verification ladder, and recommend where to stop.
 
-Two notes first. The current design has **no printed card/QR** — links are
-texted from the admin page — so "instead of the card" is moot and "in
-addition" would mean adding one (see point 5). And the person's page
-**already shows their own takes and watch links**: possession of the link
-is what shows them. So the honest shape of the request is **lost-link
-recovery and leak containment** — not a videos page, and only weakly
-"knowing it is actually them."
+Corrections of the record first: the current design has no printed
+card/QR (links are texted from the admin page), and the person's page
+already shows their own takes and watch links — possession of the link is
+what shows them. So the honest shape of request (1) is **lost-link
+recovery and leak containment**, not a videos page, and only weakly
+"knowing it is actually them": a video take shows a face, a voice take
+shows a voice, and an email code proves control of an inbox — often
+serviced by an adult child — not personhood.
 
-**What the medium already proves.** A video take shows a face; a voice
-take shows a voice. For a family funnel the camera is stronger identity
-evidence than any OTP. An email code proves control of an inbox — often
-serviced by an adult child — not personhood. Verification here raises the
-floor from "whoever holds the link" to "whoever holds the link and the
-inbox"; it does not certify the speaker.
+**1) Token shape — what is generated, how it is stored.** The token is
+`slug-tail` (see §6.1):
 
-**Recommendation (my call; trade-offs below):**
+- `slug` — a human-chosen readable name ("grandma", "uncle-ray"). UX
+  only, zero security value, collisions allowed; never relied upon.
+- `tail` — 12 characters from a 32-symbol unambiguous alphabet (no
+  0/O, 1/l/I), e.g. `grandma-k7x2m9q4tb3n` = **60 bits of entropy**: a
+  botnet guessing a million candidates per second averages ~36,000 years
+  per link, so unguessability does not lean on the rate limiter. The
+  owner's instinct is right that a long number is unnecessary — 8 base36
+  characters (41 bits) is defensible *under* the rate limits, but 12
+  lookalike-free characters cost nothing extra to read aloud and make the
+  secret unconditionally robust.
 
-1. **Capture stays possession-only.** The personal link remains the sole
-   credential for recording, for the just-recorded confirmation screen
-   (the Watch button and the delete-request button included), and for the
-   history list. Verification never appears on the capture path or one
-   screen after it; an implementation that asks for a code before the
-   record button — or before "Watch it" — violates this spec.
-2. **Add email OTP as the recovery mechanism, typed as a 6-digit code on
-   the recording device — never a magic link.** `POST /api/recover/start
-   {email}` → identical response whether or not the email is known (no
-   enumeration) → code (15-minute TTL, stored hashed, ≤5 attempts,
-   per-email lockout) → `POST /api/recover/check` returns a **fresh
-   personal link** and rotates the old token. No sessions, no cookies, no
-   user accounts: the link *is* the session; recovery is re-issuance.
-3. **No SMS in v1, probably ever.** Owner-verified and vendor-confirmed:
-   Twilio requires A2P 10DLC registration for anyone, hobbyists included,
-   and unregistered US-bound 10DLC traffic has been fully blocked since
-   September 2023 — weeks of paperwork and per-message fees to reach
-   numbers that this audience also keeps changing. Email plus the Josh
-   channel (point after next) beats that on every axis.
-4. **No Clerk (or any third-party auth) at this scale.** 4–20 known
-   people, no public signup, one flow. The honest comparison:
-   - *Clerk buys* managed deliverability, polished auth UI, sessions, MFA
-     options, SOC2 posture — none of which this design needs, and its
-     free tier (far beyond family scale) was never the real cost anyway.
-     The real costs: an external availability dependency for a private
-     family app, PII flowing to a SaaS, React-first integration into a
-     deliberately framework-free page, and one more vendor that must
-     outlive a decades-long archive ("what is Clerk?" in 2041).
-   - *The alternative is ~40 lines on infrastructure this design already
-     runs*: an SMTP provider exists for arrival mail and digests
-     regardless; the "signed token" is a hashed 6-digit code with a TTL;
-     success re-issues the personal link. Zero new accounts, zero
-     external auth surface, full longevity control.
-   - *Revisit triggers, written down so this is a decision and not a
-     dogma:* public signup ever opens; the roster grows past ~100 people;
-     password/account/portability features get requested. Any of those:
-     buy the vendor.
-5. **A printed card/QR is distribution, not identity.** A card carrying
-   the personal link (QR plus the URL in print) is actually a *good*
-   possession artifact for this audience — fridge-grade persistence,
-   survives phone replacement, needs no email — and is compatible with
-   everything above. Optional nicety; the link remains the credential
-   either way.
+Stored: the full token string is hashed (sha256) and indexed — a DB leak
+leaks no links; the slug is stored in the clear (public by nature);
+rotation keeps the slug and mints a fresh tail. Rate limits key on the
+token hash + source IP. If a presented token's slug matches but the tail
+does not, the page says "this link looks mistyped — ask Josh to re-send
+it," revealing nothing else (the slug is guessable by design; the tail is
+the secret, so the hint costs nothing).
 
-**Trade-off: why a code typed on the device, never a link** (the owner's
-position, confirmed). A magic link opens on whichever device reads the
-email — for someone recording on a phone while reading mail on a laptop,
-the fresh credential lands on the *wrong* device, and a 22-character
-random URL cannot be retyped by an 80-year-old. A 6-digit code is
-human-portable: read it anywhere, type it where it's needed. (Magic links
-also rot subtly — mail-scanner pre-fetches can consume one-time URLs.)
+**2) The forwarding problem — mitigations and what they are worth.**
+Inherent to bearer URLs: a forwarded link *is* the credential.
 
-**Residual risks, stated honestly.** Deliverability: the code lands in a
-spam folder for exactly the demographic least able to recover from that.
-Mitigations: proper SPF/DKIM through the SMTP provider, and recovery
-channel #2 — **ask Josh**: the admin page re-sends the link by text
-(zero-tech, always works, and the only channel for relatives with no
-email at all). Recovery is also logged and surfaced in the digest, both
-as a kindness signal and an abuse signal.
+- **Worth it — one-person-one-token** (already the rule): rotation on
+  suspicion or recovery is instant containment; there is never a second
+  live link for the same person.
+- **Worth it — no share affordance:** no share or copy-link control
+  anywhere in the UI, and deliberately neutral link-preview metadata
+  (`og:title` "Family Stories") so pasting the URL into a family chat
+  does not render an enticing card. The browser's URL bar is unavoidable;
+  the page simply never advertises sharing.
+- **Worth it — new-device flag:** the arrival email and digest note when
+  a take came from a device not seen before — the anomaly signal that
+  makes forwarding *visible*.
+- **Worth it — once-per-device verification (the ladder below):** the
+  only structural mitigation, because a forwarded link lands on a device
+  the owner has never used.
+- **Not worth it:** origin-bound WebCrypto device keys (v2 machinery —
+  key-loss and rotation flows multiply, elderly device churn breaks
+  them); scheduled capture windows (kills spontaneity); per-session
+  codes (violates one-tap recording).
+- **Accepted residual:** whoever gets the link *before the owner ever
+  opens it* becomes the "first device" (see grace below) — bounded by the
+  new-device flag and by the medium itself showing faces.
+
+**3) The verification ladder.**
+
+- **v0 — possession only.** Identity = holds the link. Frictionless;
+  forwarding = full access. (What this spec said before the follow-up.)
+- **v1 — possession + once-per-device email code. Recommended stop,
+  with first-device grace:**
+  - The **first device** to open a fresh or rotated link registers
+    silently — no code, recording one tap. This protects the
+    highest-stakes moment, the twice-a-year relative opening the texted
+    link for the first time, from the spam-folder dead end.
+  - **Every other device** gets one 6-digit email code (15-minute TTL,
+    stored hashed, ≤5 attempts, per-email lockout, no-enumeration
+    responses), then is remembered. One wall; record and history both sit
+    behind it on non-remembered devices.
+  - **Remembered-device cookie:** server-set, HttpOnly, Secure,
+    SameSite=Lax, opaque 128-bit id stored hashed with (person,
+    first-seen, last-seen). Life **~1 year with sliding renewal on every
+    visit — not the owner's 90 days.** At 90 days, a twice-a-year
+    recorder — the *expected* usage pattern — codes at every visit; at
+    one year sliding they never code. The owner's own requirement,
+    "recording stays one tap," is better served by the longer sliding
+    window; 90 days quietly taxes exactly the intended audience.
+  - The code is **typed on the recording device, never a magic link**
+    (owner's position, confirmed: a link opens on whichever device reads
+    the email — the wrong device, for someone recording on a phone while
+    reading mail on a laptop — and mail-scanner pre-fetches consume
+    one-time URLs).
+  - Rotation (recovery or suspicion) resets the device registry; the
+    registry is person-scoped, so a couple sharing one iPad each code
+    once, separately, then are remembered.
+  - The Josh channel (admin re-sends the link by text) remains the
+    zero-tech fallback for people whose email is a spam folder or a
+    memory.
+  - Verification never appears per session, per take, or on the
+    just-recorded confirmation screen (Watch it and the delete request
+    included); an implementation that codes the confirmation screen
+    violates this spec.
+- **v2 — accounts (Clerk or equivalent).** Only on evidence, below.
+
+**Recommendation: build v1 exactly as above and stop.** First-device
+grace buys nearly all the forwarding containment of full per-device
+gating — the threat is a *second* device, not the first — at a cost of one
+code per genuinely new device, amortized to zero for anyone who visits
+more than once a year.
+
+**Evidence that would justify moving up (v1 → v2):** the roster passes
+~100 people, or public signup is requested; observed misuse of a
+forwarded link (a take that is not the person — caught by the new-device
+flag or by the video itself; a delete-request storm; watch-link access
+from outside the family); recovery failures becoming routine (codes sent
+but not completed, Josh-channel rescues dominating); password,
+portability, or separate-family-branch requests.
+
+**Evidence that would justify moving down (v1 → v0):** code prompts
+blocking first recordings — the log knows ("code sent, no take within
+24 h," repeated) — or a year of digests showing re-codes with zero
+anomalies, meaning the friction is buying nothing.
+
+**No SMS in any rung.** Owner-verified and vendor-confirmed: Twilio
+requires A2P 10DLC registration for anyone, hobbyists included, and
+unregistered US-bound 10DLC traffic has been fully blocked since
+September 2023 — weeks of paperwork and per-message fees to reach numbers
+this audience also keeps changing.
+
+**No Clerk below v2.** 4–20 known people, no public signup, one flow. The
+honest comparison: ~40 lines on SMTP this design already runs, versus an
+external availability dependency for a private family app, PII to a SaaS,
+React-first integration into a deliberately framework-free page, and one
+more vendor that must outlive a decades-long archive. (Clerk does support
+email magic links, email OTP, and SMS OTP, and its free tier is far
+beyond family scale — owner-verified; none of that changes the calculus
+below the triggers.)
+
+**A printed card/QR is distribution, not identity.** A card carrying the
+personal link (QR plus the URL in print — now a *short*, readable URL) is
+a good possession artifact for this audience: fridge-grade persistence,
+survives phone replacement, needs no email. Optional nicety; the link
+remains the credential either way.
+
+**Residual risks, stated honestly.** Deliverability (the code lands in a
+spam folder for exactly the demographic least able to recover from that)
+— mitigated by sender-side SPF/DKIM and the Josh channel. The
+first-device grace is spoofable by whoever opens the link first —
+bounded by the new-device flag and by faces. And the ladder is
+instrumented: the digest reports codes sent vs completed, so rung
+movements stay evidence-driven rather than vibes-driven.
 
 ### 6.2 The recording page (what the relative experiences)
 
@@ -277,8 +352,11 @@ At the very bottom of the greeting, one quiet line:
 
 → enter the email Josh has for you → a 6-digit code arrives → typed right
 here, on this device → the page is yours again (a fresh link; the old one
-retires). No magic link anywhere; §6.1a explains why. This is the only
-place verification ever appears.
+retires). No magic link anywhere; §6.1a explains why. The same code —
+typed on this device — is also the one wall a *second* device sees (a
+forwarded link, a new iPad): once, then that device is remembered
+(§6.1a, the ladder). On the first device of a fresh link and on
+remembered devices, verification never appears at all.
 
 **State 2 — recording.** After the browser's own camera prompt: live preview
 (selfie), the person's own face large, a pulsing red border, elapsed time in
@@ -564,6 +642,7 @@ Google Drive — "Family Stories/"
 | Battery dies mid-take | On next link open: saved-so-far banner | Everything uploaded is safe (I2/I3) | — |
 | Take exceeds 60 min | "Let's continue in a new video" at 58 min | Second take file | — |
 | Recovery code never arrives (spam folder, or no email at all) | "Ask Josh to re-send your link" (channel #2, §6.1a) | Nothing at risk; admin re-issues the link | Recovery attempts logged; failed ones visible in admin + digest |
+| Link opened on a second/new device (forwarded link, new iPad) | One-time email code, then remembered (§6.1a ladder) | First device of a fresh/rotated token registers silently; rotation resets the registry | Arrival email + digest flag "first time on a new device" |
 
 ### 6.8 Laptop politeness (the dev-machine constraint)
 
