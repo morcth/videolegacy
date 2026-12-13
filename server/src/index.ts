@@ -20,7 +20,14 @@ const { publicServer, adminServer, ingest } = createHttpServer({ db, cfg, dataDi
 // crash. The 60 s re-sweep interval is registered only after both
 // binds succeed: a failed boot must not leave a timer holding the
 // event loop open — and firing the sweep against a closed db.
-ingest.autoFinalizeStale(cfg.limits.backstopMinutes);
+try {
+  ingest.autoFinalizeStale(cfg.limits.backstopMinutes);
+} catch (err) {
+  // The sweep is idempotent — log and fall through to startup; the 60 s
+  // interval retries it. A sweep error (a throwing pipeline hook, once
+  // Task 9 wires one) must never take the process down.
+  console.error(`boot sweep failed: ${err instanceof Error ? err.message : String(err)}`);
+}
 
 try {
   await bind(publicServer, cfg.port);
