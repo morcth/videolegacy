@@ -306,6 +306,9 @@ test("voice after voice: the waveform stays live on the second take (pilot findi
   const first = await snapshot();
   await page.waitForTimeout(400);
   expect(await snapshot(), "take 1's waveform must draw").not.toBe(first);
+  // the page's one display-only AudioContext: created exactly once so far
+  const probe1 = await page.evaluate(() => window.__E2E_WAVEFORM?.());
+  expect(probe1).toEqual({ contextState: "running", sourceWired: true, contextCreations: expect.any(Number) });
   await stopToSaved();
 
   // take 2 — voice-after-voice, the pilot's dead-line case
@@ -314,11 +317,18 @@ test("voice after voice: the waveform stays live on the second take (pilot findi
   await startVoice();
 
   // the mechanism pin: ONE AudioContext for the page — alive and running
-  // on the second take (not closed per take and re-created, the path that
-  // hands back a suspended context on Android Chrome), with this take's
-  // source wired into it
-  const probe = await page.evaluate(() => window.__E2E_WAVEFORM?.());
-  expect(probe).toEqual({ contextState: "running", drawing: true });
+  // on the second take, with this take's source wired into it. The
+  // contextCreations counter is the reuse invariant itself: a per-take
+  // close→re-create (the Android pilot bug's trigger) bumps it between
+  // takes EVEN WHEN the re-created context runs fine — which is exactly
+  // what desktop Chromium does, so this assertion catches the regression
+  // the suspended-state symptom cannot show here.
+  const probe2 = await page.evaluate(() => window.__E2E_WAVEFORM?.());
+  expect(probe2).toEqual({
+    contextState: "running",
+    sourceWired: true,
+    contextCreations: probe1.contextCreations,
+  });
 
   // the observable pin: the second take's wave moves too — two snapshots
   // a few hundred ms apart differ (a frozen/suspended analyser redraws
