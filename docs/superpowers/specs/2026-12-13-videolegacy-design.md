@@ -1,9 +1,11 @@
 # Family Stories — design
 
 Date: 2026-12-13
-Status: **draft — awaiting approval**
+Status: **approved** — Josh's approval message, 2026-12-13 ("fold them in
+and proceed"); its five answers are folded into the sections below and
+recorded in the session ledger. Delivery (final, same day): spec lives on
+`main` and is pushed to `origin/main` directly.
 Repo: `videolegacy` (greenfield)
-Branch for artefacts: `agent/videolegacy-spec` (local only, nothing pushed)
 
 ## 1. Intent
 
@@ -22,8 +24,9 @@ backgrounded tabs, weak mobile data, and phones from 2016.
 
 ## 2. Users
 
-- ** Relatives — 15–25 people.** iPhones on iOS 15+ and Android phones, some
-  laptops. English UI. They will not read instructions.
+- ** Relatives — 15–25 people.** Phones at most 2–3 years old: iPhones on
+  iOS 26/27 (27.2.1 current, Nov 2026), Androids of the same vintage,
+  some laptops. English UI. They will not read instructions.
 - **Josh (me) — operator.** Developer; runs Docker + Tailscale on an
   always-on Linux laptop; wants zero maintenance and no interference with his
   own work on that machine.
@@ -85,12 +88,12 @@ backgrounded tabs, weak mobile data, and phones from 2016.
 |---|---|---|
 | C1 | `getUserMedia` requires a secure context (HTTPS or localhost); `navigator.mediaDevices` is `undefined` otherwise (MDN). | Public hostname with valid cert. Family is not on the tailnet → Cloudflare Tunnel. |
 | C2 | Cloudflare-proxied requests (Tunnels are always proxied) cap request bodies at **100 MB on Free/Pro**. | A 10-min take (~112 MB) CANNOT be one request. Uploads must be chunked ≤ ~15 MB. Chunking is a correctness requirement, not an optimization. |
-| C3 | iOS Safari ends/mutes camera capture when the tab hides or the screen locks (WebKit bug 172200 behaviour; still true on iOS 26). Wake Lock exists iOS 16.4+ (standalone fixed 18.4) but never survives app/tab switching. | Interruptions must *end takes and save*, never try to resume capture. Wake lock is best-effort for the happy path only. |
+| C3 | iOS Safari ends/mutes camera capture when the tab hides or the screen locks (WebKit bug 172200 behaviour; still true on iOS 26). Wake Lock exists iOS 16.4+ (standalone fixed 18.4) but never survives app/tab switching. | Interruptions must *end takes and save*, never try to resume capture. Wake lock is best-effort for the happy path — and at the iOS 18+ floor every supported device has it, standalone included. |
 | C4 | MediaRecorder codecs: Safari = MP4/H.264/AAC (only, until 18.4). Chrome 126+ (Jun 2024) records MP4/H.264/AAC **when asked**; default is WebM VP8/VP9+Opus. Firefox: WebM/Opus only. | Request `video/mp4;codecs="avc1,mp4a.40.2"` with `isTypeSupported` fallback to WebM. Transcode becomes a rare fallback path, not the norm. |
 | C5 | Default bitrates: Chrome 2.5 Mbps, Safari 10 Mbps, Firefox 2.5 Mbps. Explicit `videoBitsPerSecond` is honoured (incl. iOS). | Cap at capture: 720p @ 1.5 Mbps + audio 96k. Space is won at record time, not in post. |
 | C6 | Timeslice chunks are not independently playable (only the first carries the WebM init segment / MP4 init data). Chunk sizes are irregular (Safari camera-pause can emit 15× blobs; Chrome-on-Android screen lock emits one huge chunk on unlock). | Server reassembles one continuous file per take; client treats chunks as an ordered byte stream, never as files. Batch POSTs; never trust chunk sizes. |
 | C7 | rclone's shared Google Drive `client_id` "is being retired and will stop working during 2026" (rclone docs). Drive upload cap 750 GiB/day (rclone docs) — irrelevant here. `drive.file`-scope files are invisible to rclone after a client_id change. | Own OAuth client, published (not "Testing" mode — grants expire weekly in Testing), unverified-but-published is fine for personal use. Use `drive` scope pinned to a root folder. |
-| C8 | Storage at target volume ≈ 4.5–5 GB/yr (≈ 9 GB/yr worst case if every take needed an original kept). Free tier 15 GB; 100 GB = $1.99/mo. | Compactness at capture yes; storage-driven deletions no. Originals kept. |
+| C8 | Storage at target volume ≈ 4.5–5 GB/yr (≈ 9 GB/yr worst case if every take needed an original kept). Free tier 15 GB; 100 GB = $1.99/mo. Archive lives in the daughter's dedicated account — created recently, no space used, so the runway is clean (set at approval); the inactive-account liability that offsets this is handled in §6.5. | Compactness at capture yes; storage-driven deletions no. Originals kept. |
 | C9 | x264 720p veryfast encodes at 43–100+ fps on ordinary CPUs. | 3-min clip ≈ under a minute on 2 capped threads. CPU containment: `nice 19`, `-threads 2`, container `--cpus 1.5`. |
 
 ## 5. Approaches considered
@@ -421,6 +424,14 @@ message, it is out of scope for v1 and comes back as a new decision.
 
 ### 6.3 Capture and upload (the engineering core)
 
+**Supported floor (set at approval, 2026-12-13): iOS 18+ Safari and
+current Chrome on Android/desktop.** Family phones are 2–3 years old (iOS
+26/27 today), so this floor is generous, and it buys a real simplification:
+no fallback design for older devices — **no file-upload path, no legacy
+capture mode** — a device below the floor gets the plain-language "please
+use another device" page (§6.7). At this floor every supported iOS has
+Wake Lock (16.4+) including standalone mode (fixed in 18.4).
+
 **Order of operations while recording:**
 
 1. `getUserMedia({video: {width: ideal 1280, height: ideal 720, frameRate:
@@ -512,8 +523,10 @@ finish (or auto-finalize)
     equivalent is permissions.create type=anyone role=reader, then store
     webViewLink); store the URL against the take
   → best-effort: files.update copyRequiresWriterPermission=true
-    (see §6.5 caveat — attempted, never depended on)
-  → mark take saved; email arrival (with the watch link); delete staging
+    (see §6.5 caveat — attempted, never depended on; executed as a
+    runbook step with evidence, §8)
+  → mark take saved; email arrival (with the watch link); **retain the
+    local copy as the second archive location (§6.5 — never pruned)**
 ```
 
 Notes:
@@ -545,6 +558,10 @@ Notes:
   The original always reaches Drive: as the take file itself (MP4-native), or
   in `originals/` (transcoded takes).
 - **I5** — Every public request body is ≤ 15 MB (C2 hard cap 100 MB).
+- **I6** — The local mirror is the second location of record: takes are
+  retained locally after Drive verification (never pruned for space at
+  current volumes), and Drive↔mirror drift is reconciled weekly with an
+  alert (§6.5).
 
 ### 6.5 Where the video ends up (formats, layout, retention)
 
@@ -588,13 +605,32 @@ Google Drive — "Family Stories/"
   - **Anonymous viewing is Drive's player, not ours** — subject to Google's
     player, sign-in prompts, and abuse heuristics, none of which this app
     controls or can promise around.
-- Daughter's access: share the folder with her Google account when she has
-  one; the Drive folder — not this app — is the inheritance. Also worth
-  configuring Google's Inactive Account Manager for the owning account so
-  the archive is reachable if Josh isn't. (A two-minute task, flagged here
-  because "decades" is the actual requirement.)
-- Laptop retention: staging is scratch (deleted post-verify); SQLite keeps
-  metadata + a per-take event log; a nightly tiny backup (DB + logs) goes to
+- Daughter's access: the archive already lives in **her** dedicated
+  account (decided at approval: created recently, no space used) — she
+  inherits by owning it. Josh holds the account's credentials until she
+  is old enough to take custody, and the Inactive Account Manager plus the
+  yearly sign-in discipline (next bullet) are configured on that account.
+  (A two-minute task, flagged here because "decades" is the actual
+  requirement.)
+- **Durability: two locations, deliberately (set at approval, 2026-12-13).
+  Not a footnote, a rule.** The owning account is the daughter's, and
+  Google's inactive-account policy (owner-verified and confirmed against
+  Google's own policy pages: an account unused for **two years** may be
+  deleted together with its data) makes an archive nobody signs into a
+  decade-scale liability. Therefore:
+  - **Yearly sign-in discipline.** Either the archive lives in an account
+    Josh signs into routinely, or — as chosen, the daughter's — the digest
+    carries a once-a-year reminder: "sign into the archive account and
+    use Drive for a few minutes." The requirement is Josh's to honor; the
+    app makes it impossible to forget.
+  - **The local copy is the second location, not a convenience.** Nothing
+    is pruned after Drive verification: the staging directory becomes a
+    durable local mirror of the archive (≈5 GB/yr growth, decades of
+    headroom on any laptop disk). A weekly reconcile (`rclone check`
+    mirror vs Drive) alerts on drift; the digest reports mirror size and
+    any drift. Invariant I6 encodes this.
+- Laptop retention: the mirror above, plus SQLite (metadata + per-take
+  event log) with a nightly tiny backup (DB + logs) to
   `Family Stories/_system/`.
 
 ### 6.6 What Josh experiences
@@ -609,9 +645,11 @@ Google Drive — "Family Stories/"
   takes. Requests also surface in the digest and the admin page.
 - **Weekly digest (Monday):** per person — takes this week, minutes, days
   since last take (a gentle "60+ days" marker on the silent ones); system
-  section — anything stuck in staging, open delete requests, storage used,
-  tunnel incidents. Digest only: you do the nudging yourself, by phone
-  (decided 2026-12-13).
+  section — anything stuck in staging, open delete requests, recovery
+  codes sent vs completed, mirror size and drift, storage used, tunnel
+  incidents, and the **once-a-year archive-account sign-in reminder
+  (§6.5)**. Digest only: you do the nudging yourself, by phone (decided
+  2026-12-13).
 - **Admin page** (served only on the Tailscale interface, never through the
   tunnel): add a person (returns the link to paste into a text message),
   revoke/reissue, **re-send a link to a person — the zero-tech recovery
@@ -659,8 +697,14 @@ Google Drive — "Family Stories/"
 ### 6.9 Deployment, monitoring, migration
 
 - `docker compose` — two containers: `server` (Node + ffmpeg + rclone, two
-  volumes: `data` staging, `db`), `cloudflared` (tunnel → `server:8080`).
-  Public hostname routes only `/r/*`, `/api/*`, `/api/health`.
+  volumes: `data` staging/mirror, `db`), `cloudflared` (tunnel →
+  `server:8080`). Public hostname routes only `/r/*`, `/api/*`,
+  `/api/health`.
+- **Cloudflare account and domains already exist (decided at approval):
+  the hostname is a configuration value, not a purchase.** The named
+  tunnel and DNS record are runbook steps with verification (§8); the
+  builder develops and pilots over an ephemeral Cloudflare quick tunnel,
+  which needs no account.
 - Admin at `server:8081`, bound to the host's Tailscale IP, never routed
   through the tunnel.
 - Laptop prerequisites: auto-boot after power loss (BIOS), sleep disabled
@@ -670,9 +714,10 @@ Google Drive — "Family Stories/"
   builder's call) → email on 2 consecutive missed pings.
 - Nightly: SQLite backup + event log → `Family Stories/_system/` via rclone.
 - **VPS migration (the designed fallback):** `docker compose up` on the VPS
-  with the same two volumes (rclone-move staging; DB file is portable),
-  re-point DNS (or move the tunnel token). An afternoon, by design — the
-  stack has no home-laptop coupling beyond the volumes.
+  with the same two volumes (the data volume now carries the mirror, so it
+  moves with the stack; the DB file is portable), re-point DNS (or move
+  the tunnel token). An afternoon, by design — the stack has no
+  home-laptop coupling beyond the volumes.
 
 ### 6.10 Repository layout (outline; not built here)
 
@@ -694,22 +739,26 @@ videolegacy/
 │   └── Dockerfile            #   node + ffmpeg + rclone
 ├── deploy/
 │   ├── docker-compose.yml
-│   └── cloudflared.yml
-└── docs/superpowers/specs/   # this document
+│   ├── cloudflared.yml
+│   └── RUNBOOK.md            # Josh-executed production wiring + evidence
+└── docs/
+    ├── PILOT.md              # real-device pilot matrix + acceptance criteria
+    └── superpowers/specs/    # this document
 ```
 
 ### 6.11 What it costs to run
 
 | Item | Cost |
 |---|---|
-| Cloudflare Tunnel + DNS | $0 (domain ≈ $10/yr) |
+| Cloudflare Tunnel + DNS | $0 (account and domain already owned — hostname is config) |
 | Tailscale (admin/ops) | $0 personal tier |
-| Google One storage | $0 until ~15 GB (~3 yr at 4.5–5 GB/yr) → $1.99/mo for 100 GB (~20 yr) |
+| Google One storage | $0 until ~15 GB (~3 yr at 4.5–5 GB/yr, daughter's clean account) → $1.99/mo for 100 GB (~20 yr) |
 | SMTP (arrival + digest) | $0 (Gmail app-password or Brevo free tier) |
 | Telegram bot (delete-request pings) | $0 (bot API) |
 | Uptime monitor | $0 free tier |
 | Electricity (incremental on an always-on laptop) | ≈ $2–5/yr |
-| **Total** | **≈ $12/yr now → ≈ $35/yr once a storage tier is needed** |
+| Local mirror disk (second archive location, §6.5) | ≈ 5 GB/yr — no cost at laptop scale |
+| **Total** | **≈ $2–5/yr now → ≈ $30/yr once a storage tier is needed** |
 | VPS fallback (if invoked) | + $72–144/yr |
 | Build effort | ≈ a weekend for v1; minutes/month to run |
 
@@ -750,6 +799,26 @@ videolegacy/
 
 ## 8. What's left to the builder (plan-level latitude)
 
+**Builder rules (decided at approval, 2026-12-13 — these are constraints,
+not latitude):**
+
+- **No production credentials, ever.** The builder builds and verifies
+  against throwaway accounts only (test Google account, Cloudflare quick
+  tunnel, test Telegram bot, disposable SMTP). Every step that needs
+  Josh's real assets — the Google OAuth client, the domain and named
+  tunnel, the production bot token, production SMTP, the
+  `copyRequiresWriterPermission` verification on the real account — is a
+  runbook step Josh executes, each with a verification check and evidence
+  handed back (e.g. `rclone lsjson` of the archive root, a successful
+  healthcheck ping, a received test email, a test Telegram message, a
+  `files.get` showing the field set).
+- **Delivery (final, superseding the same-day feature-branch + PR answer):
+  push to `origin/main` directly.** This repo has no staging flow and no
+  release flow; Josh removed `main` from the pre-push guard's protected
+  list (dry-run verified). `master`/`staging`/`production`/`release`/
+  `hotfix` remain protected, and **no force-push, ever**. The spec
+  session's local-only rule applied to the design phase, not the build.
+
 - HTTP framework (fastify/hono/express), SQLite driver, SMTP library — all
   equivalent here; pick and go.
 - Exact admin authentication on the tailnet port (bind-only vs bind+token).
@@ -761,9 +830,11 @@ videolegacy/
 - Uptime-monitor and SMTP providers.
 - The VPS migration script (§6.9).
 - Test approach: unit tests for the journal; synthetic chunk-stream
-  integration tests; Playwright smoke with Chromium's fake media device; a
-  **real-device pilot matrix** (see build order) because iOS Safari is not
-  honestly testable headless.
+  integration tests; Playwright smoke with Chromium's fake media device;
+  and the **real-device pilot matrix (set at approval): iOS 26/27 Safari
+  on an actual family phone, plus one Android of the same vintage** —
+  documented as acceptance criteria in `docs/PILOT.md`, because iOS
+  Safari is not honestly testable headless.
 
 ## 9. Open item for approval
 
@@ -921,7 +992,12 @@ the cited sources; MDN/WebKit/Chromium/vendor docs preferred over blogs.
 | Drive download restriction: `copyRequiresWriterPermission`; consumer-account availability ambiguous | Google Drive API "Protect file content" guide; Drive Help "share and manage access" (toggle marked "available for work/school accounts"); community threads mixed on personal accounts — treated as best-effort, never load-bearing |
 | A2P 10DLC: registration required for anyone incl. hobbyists; unregistered US-bound traffic fully blocked since Sep 2023 | Owner-verified; independently confirmed against Twilio docs/changelog (error 30034, "full blocking" announcement) |
 | Clerk: email magic link / email OTP / SMS OTP; free tier far beyond family scale | Owner-verified; not load-bearing (recommendation is against adoption; revisit triggers in §6.1a) |
+| Google inactive-account policy: an account unused for 2 years may be deleted with its data | Owner-verified; confirmed against Google Account Help ("Inactive Google Account Policy") and blog.google ("we may delete the account and its contents") |
 | Prior art (RecordMint/Remento/StoryWorth/Kinnect) | GitHub READMEs/PRs; product FAQ/help pages; TechCrunch |
 
-*Approved by: ______ (approval of this document is the gate to
-superpowers:writing-plans; nothing gets built before it.)*
+*Approved by: Josh — 2026-12-13. Approval message: answers to the five
+gate questions ("fold them in and proceed"); all five folded in (device
+floor, Cloudflare, owning account + durability rules, credentials
+boundary, delivery mode — itself superseded same-day to direct-to-main).
+Basis recorded in the session ledger and the commit history. Next step
+per the Superpowers flow: `superpowers:writing-plans`.*
