@@ -291,4 +291,20 @@ Browser behaviours that no headless test can honestly pin (Android screen-lock c
 
 - **§8 latitude calls this plan made (surfaced for review, all within the spec's delegation):** plain `node:http` + small router instead of a framework; better-sqlite3; nodemailer over Brevo SMTP; node:test as the runner; Playwright with fake-media Chromium for e2e; admin auth = Tailscale bind + `x-admin-token`; backoff curve 1/2/5/10/30 s; fsync-per-accepted-chunk for I2; `-2` suffix for name collisions; Node 26 LTS pinned per the owner's versions rule, with Task 1 resolving every dependency's current stable major into a committed lockfile.
 - **Task order is dependency-linear;** Tasks 1–7 form the walking skeleton and gate the pilot (Task 7 Step 6). Tasks 8–12 build on it; 13 wraps.
+- **Pinned versions and provenance (currency sweep, 2026-12-13):**
+
+| Artifact | Pin | Source checked | When |
+|---|---|---|---|
+| Node runtime | `26` (engines `>=26`; host runs v26.13.1; latest v26.x = v26.15.0) | local `node --version`; nodejs.org `dist/index.json` (v27 line alpha-only — 26 is the LTS line); owner (Active LTS since 2026-10-28, host image oc-node:26) | 2026-12-13 |
+| Docker base image | `node:26-slim` (floating within major 26) | Docker Hub `library/node` tags API — tag exists | 2026-12-13 |
+| better-sqlite3 | `^13.2.0` | npm registry `dist-tags.latest` (no pre-release) | 2026-12-13 |
+| nodemailer | `^10.6.6` | npm registry `dist-tags.latest` | 2026-12-13 |
+| typescript | `^7.0.2` (dev) | npm registry `dist-tags.latest` | 2026-12-13 |
+| playwright | `^1.66.0` (dev) | npm registry `dist-tags.latest` | 2026-12-13 |
+| @types/node | `^26.6.12` (dev) | npm registry `dist-tags.latest` | 2026-12-13 |
+| SQLite | as bundled by better-sqlite3@13.2.0 (driver compiles its own) | npm registry; engine version queryable via the driver at runtime | 2026-12-13 |
+| ffmpeg | distro version — pinned at Task 13 | Debian package index at Task 13 (pending) | — |
+| rclone | distro or upstream — pinned at Task 13 | rclone.org at Task 13 (pending) | — |
+
+  ffmpeg and rclone get their sweep row when Task 13 pins them; a pin without a row is a finding.
 - **Ledger:** the executing session keeps `.superpowers/sdd/<plan>/progress.md`; findings are fixed in the task that surfaced them.
