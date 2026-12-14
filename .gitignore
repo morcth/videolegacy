@@ -3,3 +3,7 @@ dist/
 data/
 server/test/fixtures/
 test-results/
+playwright-report/
+.env
+deploy/.env
+deploy/rclone.conf

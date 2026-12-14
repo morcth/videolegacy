@@ -1,0 +1,22 @@
+# Ingress contract for the Family Stories Cloudflare tunnel.
+#
+# Mounted read-only at /etc/cloudflared/config.yml in the cloudflared
+# service (deploy/docker-compose.yml). The ONLY destination is the public
+# server port http://server:8080; the admin listener (8081) is deliberately
+# absent here and in the Cloudflare dashboard route (see deploy/RUNBOOK.md).
+#
+# Before production go-live, replace the placeholder hostname with the real
+# public hostname, and mirror the same single route in the Cloudflare
+# dashboard if the tunnel is remotely-managed (token tunnels take their
+# remote configuration from Cloudflare; this file is the local contract +
+# validation target):
+#   docker compose run --rm --entrypoint cloudflared cloudflared \
+#     tunnel --config /etc/cloudflared/config.yml ingress validate
+#
+# Static assets (/recorder.js, /upload-queue.js) are served by the same
+# public listener as /r/:token, /api/* and /api/health; those are the only
+# routes the public server exposes.
+ingress:
+  - hostname: stories.example.com
+    service: http://server:8080
+  - service: http_status:404

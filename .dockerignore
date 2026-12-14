@@ -1,0 +1,15 @@
+# Keep the Docker build context to what server/Dockerfile actually needs.
+node_modules/
+dist/
+data/
+server/test/fixtures/
+test-results/
+playwright-report/
+.git/
+.superpowers/
+docs/
+e2e/
+scripts/
+.env
+deploy/.env
+deploy/rclone.conf
