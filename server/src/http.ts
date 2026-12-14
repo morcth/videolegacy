@@ -20,6 +20,9 @@ import {
 } from "./identity.js";
 import type { Config } from "./config.js";
 import { DailyByteLimitError, type Db, type TakeRow } from "./db.js";
+import { createAdminServer } from "./admin.js";
+import { createNotify, type Notify } from "./notify.js";
+import { realClock, type Clock } from "./timers.js";
 
 /** One row of the person's history: a take whose Drive copy is confirmed. */
 export interface TakeSummary {
@@ -53,6 +56,16 @@ export interface HttpDeps {
    * into the finish route's 202); the default stays Task 4's no-op.
    */
   onFinalize?: (take: TakeRow) => void;
+  /**
+   * The notify boundary for Task 12: the delete-request route's
+   * `pingTelegram` (its ONLY caller — Telegram scope rule) and the admin's
+   * self-idempotent `sendDigest`. Defaults to the real createNotify wiring
+   * (unconfigured mail/Telegram is an honest no-op/rejection); tests inject
+   * recorders.
+   */
+  notify?: Pick<Notify, "pingTelegram" | "sendDigest">;
+  /** Injectable clock for Task 12's timestamps (delete requests, admin recovery view). */
+  clock?: Clock;
 }
 
 export interface Servers {
@@ -91,6 +104,9 @@ const DAILY_LIMIT_BODY = "You've recorded a lot today — please continue tomorr
 const CANT_START_BODY = "We couldn't start the recording — please reload the page and try again.";
 /** A finish request whose body is not {durationMs, mime} shaped. */
 const CANT_FINISH_BODY = "We couldn't finish saving that recording — please try again.";
+/** Task 12's pinned delete-request confirmation copy (spec §6.2/§6.6). */
+export const DELETE_REQUEST_CONFIRMATION =
+  "Josh will take care of it. Nothing is deleted by this page.";
 
 /** The page served when a /r/ token does not resolve — for any reason: no state is revealed. */
 const MISTYPED_PAGE = `<!doctype html>
@@ -139,6 +155,8 @@ export function createHttpServer(deps: HttpDeps): Servers {
   const limiter = new RateLimiter(REQUESTS_PER_MINUTE, RATE_WINDOW_MS);
   const ingest = createIngest({ db: deps.db, dataDir: deps.dataDir, onFinalize: deps.onFinalize });
   const identity = deps.identity ?? createIdentity({ db: deps.db, cfg: deps.cfg });
+  const notify = deps.notify ?? createNotify({ db: deps.db, cfg: deps.cfg });
+  const clock = deps.clock ?? realClock;
   const router = new Router()
     .add("GET", "/r/:token", (req, res, params) => {
       serveTokenPage(deps, identity, req, res, params.token);
@@ -159,6 +177,9 @@ export function createHttpServer(deps: HttpDeps): Servers {
     .add("POST", "/api/takes/:id/finish", (req, res, params) =>
       serveFinish(deps, ingest, req, res, params.id),
     )
+    .add("POST", "/api/takes/:id/delete-request", (req, res, params) =>
+      serveDeleteRequest(deps, notify, clock, req, res, params.id),
+    )
     .add("POST", "/api/recover/start", (req, res) => serveRecoverStart(deps, identity, req, res))
     .add("POST", "/api/recover/check", (req, res) => serveRecoverCheck(deps, identity, req, res));
 
@@ -166,10 +187,8 @@ export function createHttpServer(deps: HttpDeps): Servers {
     void handlePublicRequest(deps, limiter, router, req, res);
   });
 
-  // Admin surface lands in Task 12; until then it answers nothing.
-  const adminServer = createServer((_req, res) => {
-    plainNotFound(res);
-  });
+  // Task 12's tailnet-only admin page + JSON API on adminPort.
+  const adminServer = createAdminServer({ db: deps.db, cfg: deps.cfg, notify, clock });
 
   return { publicServer, adminServer, ingest };
 }
@@ -592,6 +611,58 @@ async function serveFinish(
       jsonReply(res, 410, { status: result.takeStatus, savedBytes: result.savedBytes });
       return;
   }
+}
+
+/**
+ * `POST /api/takes/:id/delete-request` — the saved screen's "Not right?
+ * Ask Josh to delete" control. Take-id bearer model, like the other take
+ * routes: NO token is presented or checked, and an unknown take gets the
+ * same plain 404 as every other unknown take. Any existing take — open,
+ * finalized, failed — records a delete request (asking about a saved take
+ * is the legitimate case). The row is inserted BEFORE the Telegram ping
+ * (which is fire-and-await with failure contained: Josh's channel being
+ * down must not cost the relative her confirmation), and the route answers
+ * with the exact pinned copy. The app NEVER deletes anything: there is no
+ * delete path in the codebase.
+ *
+ * Idempotent duplicate disposition: an already-open request for the same
+ * take returns the same confirmation without inserting a second row and
+ * without re-pinging Telegram (a double-tap / request storm stays one
+ * ping); once Josh marks a request handled, a later tap opens a fresh one.
+ * Tokenless, so it joins the per-IP rate bucket automatically.
+ */
+async function serveDeleteRequest(
+  deps: HttpDeps,
+  notify: Pick<Notify, "pingTelegram">,
+  clock: Clock,
+  req: IncomingMessage,
+  res: ServerResponse,
+  takeId: string,
+): Promise<void> {
+  await drainRequestBody(req);
+  const take = deps.db.getTake(takeId);
+  const person = take === undefined ? undefined : deps.db.getPerson(take.person_id);
+  if (take === undefined || person === undefined) {
+    plainNotFound(res, true);
+    return;
+  }
+  const { created } = deps.db.recordDeleteRequest(
+    take.id,
+    take.person_id,
+    new Date(clock.now()).toISOString(),
+  );
+  if (created) {
+    try {
+      await notify.pingTelegram(`Delete request: ${person.name} — take ${take.id}`);
+    } catch (err) {
+      console.error(
+        `delete request ping failed for take ${take.id}: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+    }
+  }
+  plainReply(res, 200, DELETE_REQUEST_CONFIRMATION);
 }
 
 /**

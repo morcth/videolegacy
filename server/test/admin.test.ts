@@ -1,0 +1,741 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { once } from "node:events";
+import type { Server } from "node:http";
+import Database from "better-sqlite3";
+import { loadConfig } from "../src/config.js";
+import type { Config } from "../src/config.js";
+import { openDb } from "../src/db.js";
+import type { Db, Person } from "../src/db.js";
+import { createHttpServer } from "../src/http.js";
+import { createIdentity } from "../src/identity.js";
+import { STUCK_PIPELINE_MS } from "../src/pipeline.js";
+
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+const ADMIN_TOKEN = "test-admin-token";
+const BASE_URL = "http://localhost:9999";
+const DELETE_REQUEST_COPY =
+  "Josh will take care of it. Nothing is deleted by this page.";
+const TOO_MANY_BODY = "Too many requests right now — please wait a minute.";
+
+interface FakeNotify {
+  pings: string[];
+  digestCalls: number;
+  failPing?: boolean;
+  pingTelegram(text: string): Promise<void>;
+  sendDigest(): Promise<void>;
+}
+
+function makeNotify(): FakeNotify {
+  const n: FakeNotify = {
+    pings: [],
+    digestCalls: 0,
+    async pingTelegram(text: string) {
+      n.pings.push(text);
+      if (n.failPing === true) {
+        throw new Error("telegram down");
+      }
+    },
+    async sendDigest() {
+      n.digestCalls += 1;
+    },
+  };
+  return n;
+}
+
+interface Fixture {
+  db: Db;
+  dir: string;
+  dbPath: string;
+  cfg: Config;
+  person: Person;
+  token: string;
+  notify: FakeNotify;
+  publicUrl: string;
+  adminUrl: string;
+  servers: { publicServer: Server; adminServer: Server; ingest: unknown };
+}
+
+interface StartOpts {
+  adminToken?: string;
+  linkKey?: string;
+  notify?: FakeNotify;
+  cfg?: Partial<Config>;
+}
+
+/** Every test gets its own db, ports, limiter state and Telegram/digest recorder. */
+async function withFixture(
+  fn: (f: Fixture) => void | Promise<void>,
+  opts: StartOpts = {},
+): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "videolegacy-admin-"));
+  const dbPath = join(dir, "test.db");
+  // Optional third argument is the link-store key introduced by Task 12;
+  // cast lets the RED run compile before the production signature grows.
+  const db = (openDb as (...args: unknown[]) => Db)(
+    dbPath,
+    BASE_URL,
+    ...(opts.linkKey === undefined ? [] : [opts.linkKey]),
+  );
+  const person = db.createPerson("Mom", "mom@example.com");
+  const { url } = db.issueToken(person.id);
+  const token = url.slice(url.lastIndexOf("/") + 1);
+  const cfg: Config = {
+    ...loadConfig({ ADMIN_TOKEN: opts.adminToken ?? ADMIN_TOKEN }),
+    dbPath,
+    dataDir: dir,
+    ...(opts.cfg ?? {}),
+  };
+  const notify = opts.notify ?? makeNotify();
+  const servers = createHttpServer({
+    db,
+    cfg,
+    dataDir: dir,
+    notify,
+  } as unknown as Parameters<typeof createHttpServer>[0]);
+  try {
+    const publicPort = await listenOnEphemeral(servers.publicServer);
+    const adminPort = await listenOnEphemeral(servers.adminServer);
+    await fn({
+      db,
+      dir,
+      dbPath,
+      cfg,
+      person,
+      token,
+      notify,
+      publicUrl: `http://127.0.0.1:${publicPort}`,
+      adminUrl: `http://127.0.0.1:${adminPort}`,
+      servers,
+    });
+  } finally {
+    shutdownServer(servers.publicServer);
+    shutdownServer(servers.adminServer);
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function listenOnEphemeral(server: Server): Promise<number> {
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address !== null && typeof address === "object");
+  return address.port;
+}
+
+function shutdownServer(server: Server): void {
+  server.close();
+  server.closeAllConnections();
+}
+
+interface Reply {
+  status: number;
+  body: string;
+  contentType: string | null;
+  json(): unknown;
+}
+
+async function call(
+  url: string,
+  opts: { method?: string; token?: string; body?: unknown; headers?: Record<string, string> } = {},
+): Promise<Reply> {
+  const headers: Record<string, string> = { ...(opts.headers ?? {}) };
+  if (opts.token !== undefined) {
+    headers["x-admin-token"] = opts.token;
+  }
+  let body: string | undefined;
+  if (opts.body !== undefined) {
+    headers["content-type"] = "application/json";
+    body = JSON.stringify(opts.body);
+  }
+  const res = await fetch(url, { method: opts.method ?? "GET", headers, body });
+  const text = await res.text();
+  return {
+    status: res.status,
+    body: text,
+    contentType: res.headers.get("content-type"),
+    json() {
+      return JSON.parse(text) as unknown;
+    },
+  };
+}
+
+function seedTake(
+  dir: string,
+  take: {
+    id: string;
+    personId: number;
+    kind?: string;
+    status?: string;
+    startedAt?: string;
+    bytes?: number;
+    watchUrl?: string | null;
+  },
+): void {
+  const raw = new Database(join(dir, "test.db"));
+  try {
+    raw
+      .prepare(
+        `INSERT INTO takes (id, person_id, kind, status, started_at, bytes, mime, watch_url, last_seen_at)
+         VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+      )
+      .run(
+        take.id,
+        take.personId,
+        take.kind ?? "video",
+        take.status ?? "saved",
+        take.startedAt ?? "2026-12-13T10:00:00.000Z",
+        take.bytes ?? 100,
+        take.watchUrl ?? null,
+        take.startedAt ?? "2026-12-13T10:00:00.000Z",
+      );
+  } finally {
+    raw.close();
+  }
+}
+
+function rawRows<T>(dbPath: string, sql: string, ...params: unknown[]): T[] {
+  const raw = new Database(dbPath, { readonly: true });
+  try {
+    return raw.prepare(sql).all(...params) as T[];
+  } finally {
+    raw.close();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Public delete-request route (take-id bearer model)
+// ---------------------------------------------------------------------------
+
+test("delete request: row recorded, Telegram payload names the person + take id, exact confirmation copy", async () => {
+  await withFixture(async (f) => {
+    seedTake(f.dir, { id: "takeDelete000001", personId: f.person.id, status: "saved" });
+
+    const res = await call(
+      `${f.publicUrl}/api/takes/takeDelete000001/delete-request`,
+      { method: "POST" },
+    );
+
+    assert.equal(res.status, 200);
+    assert.equal(res.body, DELETE_REQUEST_COPY);
+    assert.equal(res.contentType, "text/plain; charset=utf-8");
+
+    const rows = rawRows<{
+      person_id: number;
+      take_id: string;
+      requested_at: string;
+      status: string;
+    }>(f.dbPath, "SELECT person_id, take_id, requested_at, status FROM delete_requests");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].person_id, f.person.id);
+    assert.equal(rows[0].take_id, "takeDelete000001");
+    assert.equal(rows[0].status, "open");
+    assert.ok(Number.isFinite(Date.parse(rows[0].requested_at)), "requested_at is an ISO timestamp");
+
+    assert.equal(f.notify.pings.length, 1);
+    assert.ok(f.notify.pings[0].includes("Mom"), `payload must include the person: ${f.notify.pings[0]}`);
+    assert.ok(
+      f.notify.pings[0].includes("takeDelete000001"),
+      `payload must include the take id: ${f.notify.pings[0]}`,
+    );
+  });
+});
+
+test("delete request: unknown take gets the indistinguishable plain 404; no row and no ping", async () => {
+  await withFixture(async (f) => {
+    const unknownDelete = await call(
+      `${f.publicUrl}/api/takes/no-such-take/delete-request`,
+      { method: "POST" },
+    );
+    const unknownStatus = await call(`${f.publicUrl}/api/takes/no-such-take`);
+    assert.equal(unknownDelete.status, 404);
+    assert.equal(unknownDelete.body, unknownStatus.body);
+    assert.equal(unknownDelete.contentType, unknownStatus.contentType);
+    assert.equal(f.notify.pings.length, 0);
+    assert.equal(
+      rawRows(f.dbPath, "SELECT id FROM delete_requests").length,
+      0,
+      "unknown take must not record a row",
+    );
+  });
+});
+
+test("delete request: a finalized take still records; a second tap is idempotent (one open row, one ping)", async () => {
+  await withFixture(async (f) => {
+    seedTake(f.dir, {
+      id: "takeFinal0000001",
+      personId: f.person.id,
+      status: "failed",
+    });
+
+    const first = await call(
+      `${f.publicUrl}/api/takes/takeFinal0000001/delete-request`,
+      { method: "POST" },
+    );
+    const second = await call(
+      `${f.publicUrl}/api/takes/takeFinal0000001/delete-request`,
+      { method: "POST" },
+    );
+    assert.equal(first.status, 200);
+    assert.equal(second.status, 200);
+    assert.equal(first.body, DELETE_REQUEST_COPY);
+    assert.equal(second.body, DELETE_REQUEST_COPY);
+
+    const rows = rawRows<{ status: string; take_id: string }>(
+      f.dbPath,
+      "SELECT status, take_id FROM delete_requests WHERE take_id = ?",
+      "takeFinal0000001",
+    );
+    assert.equal(rows.length, 1, "a second tap must not duplicate the open request");
+    assert.equal(rows[0].status, "open");
+    assert.equal(f.notify.pings.length, 1, "a duplicate tap must not re-ping Telegram");
+  });
+});
+
+test("delete request: a Telegram failure still records the row and answers with the confirmation copy", async () => {
+  await withFixture(async (f) => {
+    f.notify.failPing = true;
+    seedTake(f.dir, { id: "takePingFail0001", personId: f.person.id, status: "saved" });
+    const res = await call(
+      `${f.publicUrl}/api/takes/takePingFail0001/delete-request`,
+      { method: "POST" },
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.body, DELETE_REQUEST_COPY);
+    assert.equal(
+      rawRows(f.dbPath, "SELECT id FROM delete_requests WHERE take_id = ?", "takePingFail0001").length,
+      1,
+    );
+  });
+});
+
+test("delete request joins the tokenless per-IP rate bucket (61st request → 429)", async () => {
+  await withFixture(async (f) => {
+    seedTake(f.dir, { id: "takeRate0000001", personId: f.person.id, status: "saved" });
+    let last = null as Reply | null;
+    for (let i = 0; i < 61; i++) {
+      last = await call(`${f.publicUrl}/api/takes/takeRate0000001/delete-request`, {
+        method: "POST",
+      });
+    }
+    assert.ok(last !== null);
+    assert.equal(last.status, 429);
+    assert.equal(last.body, TOO_MANY_BODY);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The no-delete guarantee (grep-level pin)
+// ---------------------------------------------------------------------------
+
+test("NO-DELETE GUARANTEE: server/src exports no take-deletion function and has no DELETE FROM takes path", () => {
+  const srcDir = join(repoRoot, "server/src");
+  for (const file of readdirSync(srcDir)) {
+    if (!file.endsWith(".ts")) continue;
+    const src = readFileSync(join(srcDir, file), "utf8");
+    assert.ok(
+      !/(delete|remove)(Take|Takes)/i.test(src),
+      `${file} mentions a take-deletion symbol`,
+    );
+    assert.ok(
+      !/DELETE\s+FROM\s+takes\b/i.test(src),
+      `${file} contains DELETE FROM takes SQL`,
+    );
+    assert.ok(
+      !/DROP\s+TABLE\s+(IF\s+EXISTS\s+)?takes\b/i.test(src),
+      `${file} contains DROP TABLE takes SQL`,
+    );
+    assert.ok(
+      !/\.add\(\s*["']DELETE["']/.test(src),
+      `${file} registers an HTTP DELETE route`,
+    );
+  }
+  const probeDb = openDb(":memory:");
+  try {
+    const dbProto = Object.getOwnPropertyNames(Object.getPrototypeOf(probeDb)).filter((name) =>
+      /(delete|remove).*take/i.test(name),
+    );
+    assert.deepEqual(dbProto, [], "Db must expose no take-deletion method");
+  } finally {
+    probeDb.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Admin server: auth trust model
+// ---------------------------------------------------------------------------
+
+test("admin auth: missing or wrong token → 404 (not 401) on every path, identical to an unknown route; empty ADMIN_TOKEN refuses everything", async () => {
+  await withFixture(async (f) => {
+    const wrong = await call(`${f.adminUrl}/api/people`, { token: "wrong-token" });
+    const missing = await call(`${f.adminUrl}/api/people`);
+    const unknown = await call(`${f.adminUrl}/no-such-admin-route`, { token: ADMIN_TOKEN });
+    assert.equal(wrong.status, 404);
+    assert.equal(missing.status, 404);
+    assert.equal(wrong.status, 404, "must not advertise with a 401");
+    assert.equal(wrong.body, unknown.body);
+    assert.equal(missing.body, unknown.body);
+    assert.equal(wrong.contentType, unknown.contentType);
+
+    for (const path of ["/", "/api/people", "/api/tunables"]) {
+      const res = await call(`${f.adminUrl}${path}`);
+      assert.equal(res.status, 404, `${path} must 404 without a token`);
+      const withWrong = await call(`${f.adminUrl}${path}`, { token: "nope" });
+      assert.equal(withWrong.status, 404, `${path} must 404 with a wrong token`);
+      assert.equal(withWrong.body, unknown.body);
+    }
+  });
+
+  await withFixture(
+    async (f) => {
+      const res = await call(`${f.adminUrl}/api/people`, { token: ADMIN_TOKEN });
+      assert.equal(res.status, 404, "empty ADMIN_TOKEN refuses every request");
+      const page = await call(`${f.adminUrl}/`, { token: ADMIN_TOKEN });
+      assert.equal(page.status, 404);
+    },
+    { adminToken: "" },
+  );
+});
+
+test("admin page: correct token serves string-built HTML (no framework, no credential in the page)", async () => {
+  await withFixture(async (f) => {
+    const res = await call(`${f.adminUrl}/`, { token: ADMIN_TOKEN });
+    assert.equal(res.status, 200);
+    assert.match(res.contentType ?? "", /^text\/html/);
+    assert.match(res.body, /Family Stories/i);
+    assert.ok(!res.body.includes(ADMIN_TOKEN), "the admin token must never be embedded in the page");
+    assert.ok(res.body.includes("x-admin-token"), "the page sends the header via an operator-entered token");
+    for (const section of ["People", "Takes", "Staging", "Recovery", "Delete requests", "Tunables", "Digest"]) {
+      assert.ok(res.body.toLowerCase().includes(section.toLowerCase()), `admin page lacks ${section}`);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Admin API: people, links, email
+// ---------------------------------------------------------------------------
+
+test("admin people: list shows the roster; add person returns a working /r/ URL", async () => {
+  await withFixture(async (f) => {
+    const list = await call(`${f.adminUrl}/api/people`, { token: ADMIN_TOKEN });
+    assert.equal(list.status, 200);
+    const people = (list.json() as { people: Array<{ id: number; name: string; email?: string | null }> })
+      .people;
+    assert.ok(people.some((p) => p.id === f.person.id && p.name === "Mom"));
+
+    const added = await call(`${f.adminUrl}/api/people`, {
+      method: "POST",
+      token: ADMIN_TOKEN,
+      body: { name: "Grandma", email: "grandma@example.com" },
+    });
+    assert.equal(added.status, 201);
+    const payload = added.json() as { url: string; person: { id: number; name: string } };
+    assert.ok(payload.url.startsWith(`${BASE_URL}/r/`), `unexpected link: ${payload.url}`);
+    const newToken = payload.url.slice(payload.url.lastIndexOf("/") + 1);
+    assert.equal(payload.person.name, "Grandma");
+    const stored = f.db.lookupToken(newToken);
+    assert.ok(stored !== null && "person" in stored && stored.person.name === "Grandma");
+    const page = await call(`${f.publicUrl}/r/${newToken}`);
+    assert.equal(page.status, 200);
+  });
+});
+
+test("admin record email updates the person row", async () => {
+  await withFixture(async (f) => {
+    const res = await call(`${f.adminUrl}/api/people/${f.person.id}/email`, {
+      method: "PUT",
+      token: ADMIN_TOKEN,
+      body: { email: "new-mom@example.com" },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(f.db.getPerson(f.person.id)?.email, "new-mom@example.com");
+  });
+});
+
+test("admin revoke/reissue rotate the token AND clear the device registry", async () => {
+  await withFixture(async (f) => {
+    f.db.rememberDevice(f.person.id, "device-hash-1", "2026-12-13T00:00:00.000Z");
+    f.db.rememberDevice(f.person.id, "device-hash-2", "2026-12-13T00:00:00.000Z");
+    assert.equal(f.db.countDevices(f.person.id), 2);
+
+    const revoked = await call(`${f.adminUrl}/api/people/${f.person.id}/revoke`, {
+      method: "POST",
+      token: ADMIN_TOKEN,
+    });
+    assert.equal(revoked.status, 200);
+    assert.equal(f.db.lookupToken(f.token), null, "the revoked link is dead");
+    assert.equal(f.db.countDevices(f.person.id), 0, "revoke resets the device registry");
+
+    f.db.rememberDevice(f.person.id, "device-hash-3", "2026-12-13T00:00:00.000Z");
+    const reissued = await call(`${f.adminUrl}/api/people/${f.person.id}/reissue`, {
+      method: "POST",
+      token: ADMIN_TOKEN,
+    });
+    assert.equal(reissued.status, 200);
+    const url = (reissued.json() as { url: string }).url;
+    assert.ok(url.startsWith(`${BASE_URL}/r/`));
+    assert.notEqual(url.slice(url.lastIndexOf("/") + 1), f.token);
+    assert.equal(f.db.countDevices(f.person.id), 0, "reissue rotation resets the device registry");
+    const newToken = url.slice(url.lastIndexOf("/") + 1);
+    assert.ok(f.db.lookupToken(newToken) !== null && "person" in (f.db.lookupToken(newToken) ?? {}));
+    assert.equal(f.db.lookupToken(f.token), null);
+  });
+});
+
+test("admin re-send link returns the CURRENT token without rotating or clearing devices, and the raw token is not in the db file", async () => {
+  await withFixture(
+    async (f) => {
+      const added = await call(`${f.adminUrl}/api/people`, {
+        method: "POST",
+        token: ADMIN_TOKEN,
+        body: { name: "Grandpa" },
+      });
+      assert.equal(added.status, 201);
+      const { url, person } = added.json() as { url: string; person: { id: number } };
+      f.db.rememberDevice(person.id, "grandpa-device-hash", "2026-12-13T00:00:00.000Z");
+
+      const resent = await call(`${f.adminUrl}/api/people/${person.id}/resend-link`, {
+        method: "POST",
+        token: ADMIN_TOKEN,
+      });
+      assert.equal(resent.status, 200);
+      assert.equal((resent.json() as { url: string }).url, url, "re-send returns the same current link");
+      assert.equal(f.db.countDevices(person.id), 1, "re-send does not reset remembered devices");
+      const rawToken = url.slice(url.lastIndexOf("/") + 1);
+      assert.ok(f.db.lookupToken(rawToken) !== null, "the old link is still the live link");
+
+      // The secret is stored encrypted (never plaintext) in the database file.
+      f.db.close();
+      const bytes = readFileSync(f.dbPath);
+      const tail = rawToken.slice(rawToken.lastIndexOf("-") + 1);
+      assert.ok(!bytes.includes(rawToken), "the raw token must not appear in the db file");
+      assert.ok(!bytes.includes(tail), "the raw tail must not appear in the db file");
+    },
+    { linkKey: ADMIN_TOKEN },
+  );
+});
+
+test("admin re-send link honestly refuses when the stored link cannot be recovered (no active token or no key)", async () => {
+  await withFixture(
+    async (f) => {
+      // This fixture opened the db without a link key: the current link was
+      // never recoverable, so re-send must NOT rotate — it answers 409.
+      const res = await call(`${f.adminUrl}/api/people/${f.person.id}/resend-link`, {
+        method: "POST",
+        token: ADMIN_TOKEN,
+      });
+      assert.equal(res.status, 409);
+      assert.equal(f.db.lookupToken(f.token) !== null, true, "re-send must not rotate on failure");
+    },
+    { linkKey: undefined },
+  );
+
+  await withFixture(
+    async (f) => {
+      f.db.revokeToken(f.person.id);
+      const res = await call(`${f.adminUrl}/api/people/${f.person.id}/resend-link`, {
+        method: "POST",
+        token: ADMIN_TOKEN,
+      });
+      assert.equal(res.status, 409, "no active token → nothing to re-send");
+    },
+    { linkKey: ADMIN_TOKEN },
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Admin API: takes, staging, delete requests, recovery attempts, digest
+// ---------------------------------------------------------------------------
+
+test("admin lists takes with statuses and staging (only stuck pipeline takes past STUCK_PIPELINE_MS)", async () => {
+  await withFixture(async (f) => {
+    seedTake(f.dir, {
+      id: "takeSaved0000001",
+      personId: f.person.id,
+      status: "saved",
+      startedAt: "2026-12-12T10:00:00.000Z",
+    });
+    seedTake(f.dir, {
+      id: "takeFailed000001",
+      personId: f.person.id,
+      status: "failed",
+      startedAt: "2026-12-12T11:00:00.000Z",
+    });
+    const now = Date.now();
+    const old = new Date(now - STUCK_PIPELINE_MS - 60_000).toISOString();
+    const fresh = new Date(now - 60_000).toISOString();
+    seedTake(f.dir, {
+      id: "takeStuck0000001",
+      personId: f.person.id,
+      status: "uploading",
+      startedAt: "2026-12-12T09:00:00.000Z",
+    });
+    seedTake(f.dir, {
+      id: "takeFresh0000001",
+      personId: f.person.id,
+      status: "normalizing",
+      startedAt: "2026-12-12T09:30:00.000Z",
+    });
+    const raw = new Database(f.dbPath);
+    try {
+      raw.prepare("UPDATE takes SET status_at = ? WHERE id = ?").run(old, "takeStuck0000001");
+      raw.prepare("UPDATE takes SET status_at = ? WHERE id = ?").run(fresh, "takeFresh0000001");
+    } finally {
+      raw.close();
+    }
+
+    const takes = await call(`${f.adminUrl}/api/takes`, { token: ADMIN_TOKEN });
+    assert.equal(takes.status, 200);
+    const takeList = (takes.json() as {
+      takes: Array<{ id: string; status: string; personName: string }>;
+    }).takes;
+    const byId = new Map(takeList.map((t) => [t.id, t]));
+    assert.equal(byId.get("takeSaved0000001")?.status, "saved");
+    assert.equal(byId.get("takeFailed000001")?.status, "failed");
+    assert.equal(byId.get("takeSaved0000001")?.personName, "Mom");
+
+    const staging = await call(`${f.adminUrl}/api/staging`, { token: ADMIN_TOKEN });
+    assert.equal(staging.status, 200);
+    const ids = (staging.json() as { staging: Array<{ id: string; status: string }> }).staging;
+    assert.ok(ids.some((t) => t.id === "takeStuck0000001" && t.status === "uploading"));
+    assert.ok(!ids.some((t) => t.id === "takeFresh0000001"), "healthy in-flight take is not stuck");
+  });
+});
+
+test("admin lists delete requests and can mark one handled without deleting anything", async () => {
+  await withFixture(async (f) => {
+    seedTake(f.dir, { id: "takeAdmin0000001", personId: f.person.id, status: "saved" });
+    const created = await call(
+      `${f.publicUrl}/api/takes/takeAdmin0000001/delete-request`,
+      { method: "POST" },
+    );
+    assert.equal(created.status, 200);
+
+    const list = await call(`${f.adminUrl}/api/delete-requests`, { token: ADMIN_TOKEN });
+    assert.equal(list.status, 200);
+    const requests = (list.json() as {
+      requests: Array<{ id: number; takeId: string; personName: string; status: string }>;
+    }).requests;
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].takeId, "takeAdmin0000001");
+    assert.equal(requests[0].personName, "Mom");
+    assert.equal(requests[0].status, "open");
+
+    const handled = await call(`${f.adminUrl}/api/delete-requests/${requests[0].id}/handled`, {
+      method: "POST",
+      token: ADMIN_TOKEN,
+    });
+    assert.equal(handled.status, 200);
+    const after = await call(`${f.adminUrl}/api/delete-requests`, { token: ADMIN_TOKEN });
+    const updated = (after.json() as { requests: Array<{ status: string; handledAt: string | null }> })
+      .requests[0];
+    assert.equal(updated.status, "handled");
+    assert.ok(updated.handledAt !== null);
+    // The take itself is untouched — the app never deletes.
+    assert.equal(f.db.getTake("takeAdmin0000001")?.status, "saved");
+  });
+});
+
+test("admin lists recovery attempts with failed ones marked", async () => {
+  await withFixture(async (f) => {
+    const failedPerson = f.db.createPerson("Failed Recovery", "failed@example.com");
+    const okPerson = f.db.createPerson("Completed Recovery", "ok@example.com");
+    const pendingPerson = f.db.createPerson("Pending Recovery", "pending@example.com");
+    const oldAt = new Date(Date.now() - 60 * 60_000).toISOString();
+    const nowAt = new Date().toISOString();
+    f.db.recordSystemEvent("code-sent", String(failedPerson.id), oldAt);
+    f.db.recordSystemEvent("code-sent", String(okPerson.id), nowAt);
+    f.db.recordSystemEvent("code-completed", String(okPerson.id), nowAt);
+    f.db.recordSystemEvent("code-sent", String(pendingPerson.id), nowAt);
+
+    const res = await call(`${f.adminUrl}/api/recovery-attempts`, { token: ADMIN_TOKEN });
+    assert.equal(res.status, 200);
+    const attempts = (res.json() as {
+      attempts: Array<{ personName: string; status: string; failed: boolean }>;
+    }).attempts;
+    const failed = attempts.find((a) => a.personName === "Failed Recovery");
+    assert.ok(failed !== undefined);
+    assert.equal(failed.failed, true);
+    assert.equal(failed.status, "failed");
+    const completed = attempts.find((a) => a.personName === "Completed Recovery");
+    assert.ok(completed !== undefined);
+    assert.equal(completed.failed, false);
+    assert.equal(completed.status, "completed");
+    const pending = attempts.find((a) => a.personName === "Pending Recovery");
+    assert.ok(pending !== undefined);
+    assert.equal(pending.failed, false);
+    assert.equal(pending.status, "pending");
+  });
+});
+
+test("admin resend digest calls the self-idempotent sendDigest", async () => {
+  await withFixture(async (f) => {
+    const res = await call(`${f.adminUrl}/api/digest/resend`, {
+      method: "POST",
+      token: ADMIN_TOKEN,
+    });
+    assert.equal(res.status, 200);
+    assert.equal(f.notify.digestCalls, 1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Admin API: runtime tunables (identity.device_wall flips the live gate)
+// ---------------------------------------------------------------------------
+
+test("tunables GET/PUT round-trip persists to the tunables table and flips identity.device_wall at gate time", async () => {
+  await withFixture(async (f) => {
+    assert.equal(f.cfg.identity.deviceWall, true);
+    const identity = createIdentity({ db: f.db, cfg: f.cfg });
+    f.db.rememberDevice(f.person.id, "some-device-hash", "2026-12-13T00:00:00.000Z");
+    assert.equal(identity.deviceGate(f.person.id), "code-required");
+
+    const initial = await call(`${f.adminUrl}/api/tunables`, { token: ADMIN_TOKEN });
+    assert.equal(initial.status, 200);
+    assert.equal(
+      (initial.json() as { tunables: Record<string, unknown> }).tunables["identity.device_wall"],
+      true,
+    );
+
+    const put = await call(`${f.adminUrl}/api/tunables`, {
+      method: "PUT",
+      token: ADMIN_TOKEN,
+      body: { "identity.device_wall": false },
+    });
+    assert.equal(put.status, 200);
+    assert.equal(
+      (put.json() as { tunables: Record<string, unknown> }).tunables["identity.device_wall"],
+      false,
+    );
+    const stored = rawRows<{ key: string; value: string }>(
+      f.dbPath,
+      "SELECT key, value FROM tunables WHERE key = ?",
+      "identity.device_wall",
+    );
+    assert.equal(stored.length, 1);
+    assert.equal(stored[0].value, "false");
+
+    // Runtime path: the same identity instance consults the tunable per gate.
+    assert.equal(identity.deviceGate(f.person.id), "grace", "wall off: no code required");
+
+    const backOn = await call(`${f.adminUrl}/api/tunables`, {
+      method: "PUT",
+      token: ADMIN_TOKEN,
+      body: { "identity.device_wall": true },
+    });
+    assert.equal(backOn.status, 200);
+    assert.equal(identity.deviceGate(f.person.id), "code-required", "wall on again: code required");
+
+    const bad = await call(`${f.adminUrl}/api/tunables`, {
+      method: "PUT",
+      token: ADMIN_TOKEN,
+      body: { "nope.unknown": true },
+    });
+    assert.equal(bad.status, 400);
+  });
+});

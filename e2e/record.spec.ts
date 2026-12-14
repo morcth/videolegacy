@@ -70,14 +70,14 @@ function takeIdFromChunkUrl(url) {
  * walking skeleton's primary path, wall on. Spec 2's re-open in the SAME
  * context keeps the vl_dev cookie and exercises the remembered path.
  *
- * @param {{dbPath: string, personId: number, baseUrl: string}} rt
+ * @param {{dbPath: string, personId: number, baseUrl: string, adminToken: string}} rt
  * @returns {Promise<string>} the fresh slug-tail token
  */
 async function freshLink(rt) {
   const { openDb } = await import(
     pathToFileURL(join(repoRoot, "dist/server/src/db.js")).href
   );
-  const db = openDb(rt.dbPath, rt.baseUrl);
+  const db = openDb(rt.dbPath, rt.baseUrl, rt.adminToken);
   try {
     db.clearDevices(rt.personId);
     const { url } = db.issueToken(rt.personId);
@@ -102,6 +102,18 @@ function takeEventKinds(dbPath, takeId) {
   const db = new Database(dbPath, { readonly: true });
   try {
     return db.prepare("SELECT kind FROM events WHERE take_id = ? ORDER BY id").all(takeId).map((e) => e.kind);
+  } finally {
+    db.close();
+  }
+}
+
+/** Delete-request rows for a take (read-only connection). */
+function deleteRequestsFor(dbPath, takeId) {
+  const db = new Database(dbPath, { readonly: true });
+  try {
+    return db
+      .prepare("SELECT id, person_id, take_id, requested_at, status FROM delete_requests WHERE take_id = ?")
+      .all(takeId);
   } finally {
     db.close();
   }
@@ -171,6 +183,18 @@ test("full flow: fake camera → chunks ≤ 15 MB → one intact, ffprobe-valid 
   await expect(page.locator("#state-saved")).toBeVisible();
   await expect(page.locator("#saved-title")).toHaveText("✔ Saved, Mom.");
   await expect(page.locator("#saved-line")).toHaveText("Less than a minute of story is safe.");
+
+  // Task 12's saved-screen delete-request control: the click posts to the
+  // public route, records the row (nothing is deleted) and shows the
+  // exact confirmation copy.
+  expect(takeId).not.toBe("");
+  await page.click("#delete-request");
+  await expect(page.locator("#delete-request-status")).toHaveText(
+    "Josh will take care of it. Nothing is deleted by this page.",
+  );
+  await expect(page.locator("#delete-request")).toBeHidden();
+  expect(deleteRequestsFor(rt.dbPath, takeId).length).toBe(1);
+  expect(deleteRequestsFor(rt.dbPath, takeId)[0].status).toBe("open");
 
   // I5: chunk PUTs happened and every body was within the ceiling
   expect(chunkSizes.length).toBeGreaterThan(0);
@@ -496,7 +520,7 @@ test("the wall: a second device codes once, then the page is its own again (§6.
     pathToFileURL(join(repoRoot, "dist/server/src/config.js")).href
   );
   let code = "";
-  const db = openDb(rt.dbPath, rt.baseUrl);
+  const db = openDb(rt.dbPath, rt.baseUrl, rt.adminToken);
   try {
     const identity = createIdentity({
       db,

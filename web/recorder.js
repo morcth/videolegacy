@@ -87,6 +87,9 @@ const POLL_TIMEOUT_MS = 10_000;
 /** Status-poll bound: 5 quick attempts + 55 gentle ones ≈ 9.5 min (latitude, see report). */
 const MAX_POLL_ATTEMPTS = 60;
 
+/** §6.2/§6.6's pinned delete-request confirmation copy (the server sends the same words). */
+const DELETE_REQUEST_COPY = "Josh will take care of it. Nothing is deleted by this page.";
+
 /** The still-saving line shows once this much video is waiting (≈15 s). */
 const STILL_SAVING_THRESHOLD_BYTES = 3 * 1024 * 1024;
 
@@ -583,6 +586,10 @@ export function createRecorderPage(deps = {}) {
   let bannerTake = null;
   /** In-flight guard for the recovery buttons — a double-tap must not burn attempts. */
   let recoverBusy = false;
+  /** In-flight guard for the saved screen's delete-request button. */
+  let deleteRequestBusy = false;
+  /** The take shown on the saved screen (the delete request's target). */
+  let savedTakeId = null;
 
   // Per-take state (reset by beginTake).
   let kind = null;
@@ -1501,8 +1508,58 @@ export function createRecorderPage(deps = {}) {
     el("saved-title").textContent = `✔ Saved, ${person.name}.`;
     el("saved-line").textContent = savedLine(minutes);
     el("saved-watch").hidden = true;
+    savedTakeId = id;
+    resetDeleteRequest();
     showState("saved");
     startStatusPoll(id, el("saved-watch"));
+  }
+
+  /**
+   * §6.2/§6.6's quiet delete-request control. Records the ask server-side
+   * (the app never deletes anything) and shows the server's plain
+   * confirmation copy. Pending state: disabled button + "Asking Josh…";
+   * failure: re-enabled with a plain retry line, never a dead end.
+   */
+  async function onDeleteRequest() {
+    if (deleteRequestBusy || savedTakeId === null) return;
+    deleteRequestBusy = true;
+    const button = el("delete-request");
+    const status = el("delete-request-status");
+    button.disabled = true;
+    button.textContent = "Asking Josh…";
+    status.textContent = "Asking Josh…";
+    status.hidden = false;
+    let res = null;
+    try {
+      res = await fetchJson(`/api/takes/${encodeURIComponent(savedTakeId)}/delete-request`, {
+        method: "POST",
+      });
+    } catch {
+      res = null;
+    }
+    if (res !== null && res.status === 200) {
+      status.textContent = res.text.trim() === "" ? DELETE_REQUEST_COPY : res.text;
+      status.hidden = false;
+      button.hidden = true;
+      return;
+    }
+    deleteRequestBusy = false;
+    button.disabled = false;
+    button.textContent = "Not right? Ask Josh to delete";
+    status.textContent = "We couldn't send that right now — please try again.";
+    status.hidden = false;
+  }
+
+  /** Reset the saved screen's delete-request control for the next take. */
+  function resetDeleteRequest() {
+    deleteRequestBusy = false;
+    const button = el("delete-request");
+    button.disabled = false;
+    button.hidden = false;
+    button.textContent = "Not right? Ask Josh to delete";
+    const status = el("delete-request-status");
+    status.textContent = "";
+    status.hidden = true;
   }
 
   /**
@@ -1558,6 +1615,7 @@ export function createRecorderPage(deps = {}) {
     stream = null;
     queue = null;
     takeId = null;
+    savedTakeId = null;
     stopStatusPoll();
     await loadPerson();
   }
@@ -1632,8 +1690,7 @@ export function createRecorderPage(deps = {}) {
     el("verify-cancel").addEventListener("click", () => showState("greeting"));
     el("recover-send").addEventListener("click", () => void onRecoverSend());
     el("recover-check").addEventListener("click", () => void onRecoverCheck());
-    // Left deliberately inert (its flow is a later task, per the plan):
-    //   - "Not right? Ask Josh to delete" → Task 12's delete-request endpoint
+    el("delete-request").addEventListener("click", () => void onDeleteRequest());
   }
 
   /** Entry point — reads the token from the URL, probes the floor, loads the person. */

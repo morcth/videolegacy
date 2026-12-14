@@ -7,6 +7,13 @@
 export interface Config {
   port: number;
   adminPort: number;
+  /**
+   * Admin bearer token (env ADMIN_TOKEN), sent as `x-admin-token`. Empty
+   * default = the admin API refuses every request (404, never 401). Also
+   * the key material for the encrypted-at-rest current-link store used by
+   * the admin's re-send-link action (Task 12).
+   */
+  adminToken: string;
   /** Public origin used to build /r/ links (env BASE_URL). */
   baseUrl: string;
   /** SQLite file path (env DB_PATH). */
@@ -100,6 +107,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
   return {
     port: intOr(env.PORT, 8080),
     adminPort: intOr(env.ADMIN_PORT, 8081),
+    adminToken: strOr(env, "ADMIN_TOKEN", ""),
     baseUrl: strOr(env, "BASE_URL", "http://localhost:8080"),
     dbPath: strOr(env, "DB_PATH", "data/videolegacy.db"),
     dataDir: strOr(env, "DATA_DIR", "data"),

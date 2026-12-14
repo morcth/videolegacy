@@ -6,6 +6,7 @@ test("loadConfig returns the spec defaults for an empty env", () => {
   assert.deepEqual(loadConfig({}), {
     port: 8080,
     adminPort: 8081,
+    adminToken: "",
     baseUrl: "http://localhost:8080",
     dbPath: "data/videolegacy.db",
     dataDir: "data",
@@ -35,6 +36,7 @@ test("loadConfig reads every value from env", () => {
     loadConfig({
       PORT: "9100",
       ADMIN_PORT: "9101",
+      ADMIN_TOKEN: "admin-secret",
       BASE_URL: "https://stories.example.com",
       DB_PATH: "var/other.db",
       DATA_DIR: "var",
@@ -57,6 +59,7 @@ test("loadConfig reads every value from env", () => {
     {
       port: 9100,
       adminPort: 9101,
+      adminToken: "admin-secret",
       baseUrl: "https://stories.example.com",
       dbPath: "var/other.db",
       dataDir: "var",

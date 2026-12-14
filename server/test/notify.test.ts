@@ -415,7 +415,7 @@ test("index.ts schedule: weekly reconcile runs BEFORE the digest with Task 10's 
 // Weekly digest — fixture DB renders every required section.
 // ---------------------------------------------------------------------------
 
-test("digest fixture renders people, 60+ marker, stuck staging, empty delete-requests, codes, mirror size/drift, storage, incidents, new device", async () => {
+test("digest fixture renders people, 60+ marker, stuck staging, open delete requests, codes, mirror size/drift, storage, incidents, new device", async () => {
   const clock = new FakeClock(MONDAY_8);
   await withNotify(
     async (h) => {
@@ -493,6 +493,25 @@ test("digest fixture renders people, 60+ marker, stuck staging, empty delete-req
       // A system-level incident (e.g. boot with rclone missing).
       h.db.recordSystemEvent("rclone-missing", "rclone is not available", at(6));
 
+      // Delete requests: one open (surfaces), one handled (does not).
+      rawRun(
+        h.dbPath,
+        `INSERT INTO delete_requests (person_id, take_id, requested_at, status)
+         VALUES (?, ?, ?, 'open')`,
+        mom.id,
+        momTake1.id,
+        at(3),
+      );
+      rawRun(
+        h.dbPath,
+        `INSERT INTO delete_requests (person_id, take_id, requested_at, status, handled_at)
+         VALUES (?, ?, ?, 'handled', ?)`,
+        mom.id,
+        "momTake000000002",
+        at(4),
+        at(2),
+      );
+
       // Mirror tree: 13 bytes total; takes tree: 5 bytes.
       const mirrorRoot = join(h.dir, "mirror");
       const mirrorFile = join(mirrorRoot, "Family Stories/Mom/2026/archive.mp4");
@@ -522,7 +541,11 @@ test("digest fixture renders people, 60+ marker, stuck staging, empty delete-req
 
       // System sections.
       assert.match(text, /Stuck staging: 1 — stuckTake00000001 \[uploading\]/);
-      assert.match(text, /Open delete requests: none/);
+      assert.match(text, /Open delete requests: 1 — Mom \/ momTake000000001/);
+      assert.ok(
+        !/momTake000000002/.test(text),
+        "handled delete requests must not be reported as open",
+      );
       assert.match(text, /Recovery codes: sent 2, completed 1/);
       assert.match(text, /Mirror size: 13 bytes/);
       assert.match(
@@ -552,6 +575,18 @@ test("digest fixture renders people, 60+ marker, stuck staging, empty delete-req
 // ---------------------------------------------------------------------------
 // Finding fixes — round 1.
 // ---------------------------------------------------------------------------
+
+test("digest renders Open delete requests: none when there are no open requests", async () => {
+  const clock = new FakeClock(MONDAY_8);
+  await withNotify(
+    async (h) => {
+      await h.notify.sendDigest();
+      assert.equal(h.sent.length, 1);
+      assert.match(h.sent[0].text, /Open delete requests: none/);
+    },
+    { clock },
+  );
+});
 
 test("digest Stuck staging uses STUCK_PIPELINE_MS (15 min) age: 5-min in-flight excluded, 20-min listed, boundary pinned", async () => {
   const clock = new FakeClock(MONDAY_8);
@@ -910,7 +945,7 @@ test("pingTelegram rejects clearly when telegram config is missing, and on a non
   });
 });
 
-test("TELEGRAM SCOPE RULE: no notify path except pingTelegram touches Telegram; pingTelegram has no Task 11 caller", async () => {
+test("TELEGRAM SCOPE RULE: no notify path except pingTelegram touches Telegram; the delete-request route in http.ts is pingTelegram's only caller", async () => {
   await withNotify(async (h) => {
     const person = h.db.createPerson("Mom", "mom@example.com");
     const take = seedTake(h.db, person.id, {
@@ -926,8 +961,8 @@ test("TELEGRAM SCOPE RULE: no notify path except pingTelegram touches Telegram; 
     assert.equal(h.fetchCalls.length, 0, "no non-Telegram path calls fetch/Telegram");
   });
 
-  // Grep-level pin: exactly one Telegram API URL in notify.ts; no other
-  // server source file mentions Telegram or calls pingTelegram.
+  // Grep-level pin: exactly one Telegram API URL in notify.ts; the only
+  // caller of pingTelegram is Task 12's delete-request route in http.ts.
   const notifySrc = readFileSync(join(repoRoot, "server/src/notify.ts"), "utf8");
   assert.equal((notifySrc.match(/api\.telegram\.org/g) ?? []).length, 1);
   assert.match(notifySrc, /https:\/\/api\.telegram\.org\/bot\$\{token\}\/sendMessage/);
@@ -935,7 +970,13 @@ test("TELEGRAM SCOPE RULE: no notify path except pingTelegram touches Telegram; 
   for (const file of readdirSync(srcDir)) {
     if (!file.endsWith(".ts") || file === "notify.ts") continue;
     const src = readFileSync(join(srcDir, file), "utf8");
-    assert.ok(!/pingTelegram|api\.telegram\.org/.test(src), `${file} must not use Telegram in Task 11`);
+    assert.ok(!/api\.telegram\.org/.test(src), `${file} must never call the Telegram API directly`);
+    if (file === "http.ts") {
+      const calls = src.match(/\.pingTelegram\(/g) ?? [];
+      assert.equal(calls.length, 1, "http.ts calls pingTelegram exactly once — the delete-request route");
+    } else {
+      assert.ok(!/pingTelegram/.test(src), `${file} must not call pingTelegram`);
+    }
   }
 });
 

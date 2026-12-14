@@ -1,4 +1,5 @@
 import Database from "better-sqlite3";
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { generateTail, hashToken, slugify } from "./tokens.js";
 
 export interface Person {
@@ -23,8 +24,12 @@ interface PersonRow {
  * build the /r/ link returned by `issueToken` (env BASE_URL at the call
  * site; the server passes `config.baseUrl`).
  */
-export function openDb(path: string, baseUrl = "http://localhost:8080"): Db {
-  return new Db(path, baseUrl);
+export function openDb(
+  path: string,
+  baseUrl = "http://localhost:8080",
+  linkStoreKey = "",
+): Db {
+  return new Db(path, baseUrl, linkStoreKey);
 }
 
 interface Migration {
@@ -219,6 +224,40 @@ const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX idx_system_events_at ON system_events(at);
     `,
   },
+  {
+    id: 9,
+    name: "delete_requests_tunables_link_store",
+    // Task 12, additive: delete requests (the app never deletes a take —
+    // this table only records the person's ask), persisted runtime
+    // tunables (incl. identity.device_wall, consulted at gate time), and
+    // the encrypted-at-rest current-link column that makes the admin's
+    // zero-friction re-send-link possible without storing the raw token
+    // (a db leak alone still leaks no links; see Db.getCurrentLink).
+    // The partial unique index makes "one open request per take" a
+    // database invariant, so duplicate taps are idempotent under races.
+    sql: `
+      CREATE TABLE delete_requests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        person_id INTEGER NOT NULL REFERENCES people(id),
+        take_id TEXT NOT NULL REFERENCES takes(id),
+        requested_at TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open',
+        handled_at TEXT
+      );
+
+      CREATE INDEX idx_delete_requests_take ON delete_requests(take_id);
+      CREATE INDEX idx_delete_requests_status ON delete_requests(status);
+      CREATE UNIQUE INDEX idx_delete_requests_one_open
+        ON delete_requests(take_id) WHERE status = 'open';
+
+      CREATE TABLE tunables (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+
+      ALTER TABLE tokens ADD COLUMN token_encrypted TEXT;
+    `,
+  },
 ];
 
 interface TokenRow {
@@ -303,6 +342,27 @@ export interface EventRow {
 }
 
 /**
+ * One delete request (Task 12, migration 9): the relative's ask to have a
+ * take deleted. `status` is `open` or `handled` (operator bookkeeping —
+ * the app itself has no delete path for takes). `person_name` is joined
+ * for the admin list and the weekly digest.
+ */
+export interface DeleteRequestRow {
+  id: number;
+  person_id: number;
+  person_name: string;
+  take_id: string;
+  requested_at: string;
+  status: string;
+  handled_at: string | null;
+}
+
+export interface TunableRow {
+  key: string;
+  value: string;
+}
+
+/**
  * One system-level event (Task 11, migration 8): the non-take-scoped part
  * of the operator log — recovery `code-sent` / `code-completed`, boot or
  * schedule incidents (`rclone-missing`, `reconcile-failed`). `detail` is
@@ -368,6 +428,18 @@ interface Statements {
   listStuckPipelineTakes: Database.Statement;
   setTakeFinalizingIfStatus: Database.Statement;
   setTakeFinalizingIfFailed: Database.Statement;
+  getCurrentTokenLink: Database.Statement;
+  insertDeleteRequest: Database.Statement;
+  getDeleteRequest: Database.Statement;
+  getOpenDeleteRequestByTake: Database.Statement;
+  listDeleteRequests: Database.Statement;
+  listOpenDeleteRequests: Database.Statement;
+  markDeleteRequestHandled: Database.Statement;
+  listAllTakes: Database.Statement;
+  listRecoveryCodes: Database.Statement;
+  getTunable: Database.Statement;
+  setTunable: Database.Statement;
+  listTunables: Database.Statement;
 }
 
 function toPerson(row: PersonRow): Person {
@@ -399,12 +471,20 @@ export class DailyByteLimitError extends Error {
 export class Db {
   private readonly db: Database.Database;
   private readonly baseUrl: string;
+  private readonly linkKey: Buffer | null;
   private readonly stmt: Statements;
   private closed = false;
 
-  constructor(path: string, baseUrl: string) {
+  constructor(path: string, baseUrl: string, linkStoreKey = "") {
     this.db = new Database(path);
     this.baseUrl = baseUrl;
+    this.linkKey =
+      linkStoreKey === ""
+        ? null
+        : createHash("sha256")
+            .update("videolegacy-link-store-v1\0")
+            .update(linkStoreKey)
+            .digest();
     this.db.pragma("foreign_keys = ON");
     this.migrate();
     this.stmt = {
@@ -419,7 +499,10 @@ export class Db {
       ),
       setPersonEmail: this.db.prepare("UPDATE people SET email = ? WHERE id = ?"),
       insertToken: this.db.prepare(
-        "INSERT INTO tokens (person_id, hash, slug) VALUES (?, ?, ?)",
+        "INSERT INTO tokens (person_id, hash, slug, token_encrypted) VALUES (?, ?, ?, ?)",
+      ),
+      getCurrentTokenLink: this.db.prepare(
+        "SELECT hash, token_encrypted FROM tokens WHERE person_id = ? AND active = 1 LIMIT 1",
       ),
       deactivatePersonTokens: this.db.prepare(
         "UPDATE tokens SET active = 0 WHERE person_id = ? AND active = 1",
@@ -581,6 +664,51 @@ export class Db {
         SET status = 'finalizing', status_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
         WHERE id = ? AND status = 'failed'
       `),
+      insertDeleteRequest: this.db.prepare(
+        "INSERT INTO delete_requests (person_id, take_id, requested_at) VALUES (?, ?, ?)",
+      ),
+      getDeleteRequest: this.db.prepare(`
+        SELECT d.id, d.person_id, p.name AS person_name, d.take_id, d.requested_at, d.status, d.handled_at
+        FROM delete_requests d
+        JOIN people p ON p.id = d.person_id
+        WHERE d.id = ?
+      `),
+      getOpenDeleteRequestByTake: this.db.prepare(`
+        SELECT d.id, d.person_id, p.name AS person_name, d.take_id, d.requested_at, d.status, d.handled_at
+        FROM delete_requests d
+        JOIN people p ON p.id = d.person_id
+        WHERE d.take_id = ? AND d.status = 'open'
+        LIMIT 1
+      `),
+      listDeleteRequests: this.db.prepare(`
+        SELECT d.id, d.person_id, p.name AS person_name, d.take_id, d.requested_at, d.status, d.handled_at
+        FROM delete_requests d
+        JOIN people p ON p.id = d.person_id
+        ORDER BY d.id DESC
+      `),
+      listOpenDeleteRequests: this.db.prepare(`
+        SELECT d.id, d.person_id, p.name AS person_name, d.take_id, d.requested_at, d.status, d.handled_at
+        FROM delete_requests d
+        JOIN people p ON p.id = d.person_id
+        WHERE d.status = 'open'
+        ORDER BY d.id
+      `),
+      markDeleteRequestHandled: this.db.prepare(
+        "UPDATE delete_requests SET status = 'handled', handled_at = ? WHERE id = ? AND status = 'open'",
+      ),
+      listAllTakes: this.db.prepare(`
+        SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url, last_seen_at, duration
+        FROM takes
+        ORDER BY started_at DESC, id DESC
+      `),
+      listRecoveryCodes: this.db.prepare(
+        "SELECT person_id, hash, expires_at, attempts, locked_until FROM recovery_codes ORDER BY person_id",
+      ),
+      getTunable: this.db.prepare("SELECT value FROM tunables WHERE key = ?"),
+      setTunable: this.db.prepare(
+        "INSERT INTO tunables (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      ),
+      listTunables: this.db.prepare("SELECT key, value FROM tunables ORDER BY key"),
     };
   }
 
@@ -657,9 +785,60 @@ export class Db {
     const token = `${row.slug}-${generateTail()}`;
     this.db.transaction(() => {
       this.stmt.deactivatePersonTokens.run(personId);
-      this.stmt.insertToken.run(personId, hashToken(token), row.slug);
+      this.stmt.insertToken.run(personId, hashToken(token), row.slug, this.encryptToken(token));
     })();
     return { slug: row.slug, url: `${this.baseUrl}/r/${token}` };
+  }
+
+  /**
+   * The current active link for the admin's re-send action — WITHOUT
+   * rotating it (Task 8's watch-item: zero friction for remembered
+   * devices). The raw token never lands in the database: `issueToken`
+   * stores AES-256-GCM ciphertext (key derived from ADMIN_TOKEN) next to
+   * the sha256 hash, and this decrypts only the active row and verifies
+   * the digest before returning the URL. Returns null when there is no
+   * active token, no stored ciphertext (db opened without the key), or
+   * the ciphertext cannot be authenticated (e.g. ADMIN_TOKEN changed) —
+   * callers must then answer honestly rather than silently rotating.
+   */
+  getCurrentLink(personId: number): string | null {
+    const row = this.stmt.getCurrentTokenLink.get(personId) as
+      | { hash: string; token_encrypted: string | null }
+      | undefined;
+    if (row === undefined || row.token_encrypted === null) {
+      return null;
+    }
+    const token = this.decryptToken(row.token_encrypted);
+    if (token === null || hashToken(token) !== row.hash) {
+      return null;
+    }
+    return `${this.baseUrl}/r/${token}`;
+  }
+
+  private encryptToken(token: string): string | null {
+    if (this.linkKey === null) return null;
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", this.linkKey, iv);
+    cipher.setAAD(Buffer.from("videolegacy-token-v1"));
+    const ciphertext = Buffer.concat([cipher.update(token, "utf8"), cipher.final()]);
+    return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]).toString("base64");
+  }
+
+  private decryptToken(stored: string): string | null {
+    if (this.linkKey === null) return null;
+    try {
+      const raw = Buffer.from(stored, "base64");
+      if (raw.length < 28) return null;
+      const iv = raw.subarray(0, 12);
+      const tag = raw.subarray(12, 28);
+      const ciphertext = raw.subarray(28);
+      const decipher = createDecipheriv("aes-256-gcm", this.linkKey, iv);
+      decipher.setAAD(Buffer.from("videolegacy-token-v1"));
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+    } catch {
+      return null;
+    }
   }
 
   /** Deactivate the person's active token (the link stops working immediately). */
@@ -1163,6 +1342,78 @@ export class Db {
   /** Drop the person's outstanding code — one-time use on success. */
   deleteRecoveryCode(personId: number): void {
     this.stmt.deleteRecoveryCode.run(personId);
+  }
+
+  /** Every outstanding recovery-code row, ordered by person (admin view). */
+  listRecoveryCodes(): RecoveryRow[] {
+    return this.stmt.listRecoveryCodes.all() as RecoveryRow[];
+  }
+
+  /** Every take with its current status, newest first (the admin table). */
+  listAllTakes(): TakeRow[] {
+    return this.stmt.listAllTakes.all() as TakeRow[];
+  }
+
+  /**
+   * Record the person's request to have a take deleted. Idempotent against
+   * an already-open request for the same take: a second tap returns the
+   * existing row with `created: false`, so there is at most one open
+   * request per take (also enforced by the partial unique index) and the
+   * caller pings Telegram only on a fresh request. `requestedAtIso` comes
+   * from the caller's clock.
+   */
+  recordDeleteRequest(
+    takeId: string,
+    personId: number,
+    requestedAtIso: string,
+  ): { id: number; created: boolean } {
+    return this.db.transaction(() => {
+      const existing = this.stmt.getOpenDeleteRequestByTake.get(takeId) as
+        | DeleteRequestRow
+        | undefined;
+      if (existing !== undefined) {
+        return { id: existing.id, created: false };
+      }
+      const info = this.stmt.insertDeleteRequest.run(personId, takeId, requestedAtIso);
+      return { id: Number(info.lastInsertRowid), created: true };
+    })();
+  }
+
+  /** One delete request by id (admin actions), or undefined. */
+  getDeleteRequest(id: number): DeleteRequestRow | undefined {
+    return this.stmt.getDeleteRequest.get(id) as DeleteRequestRow | undefined;
+  }
+
+  /** Every delete request, newest first (admin list). */
+  listDeleteRequests(): DeleteRequestRow[] {
+    return this.stmt.listDeleteRequests.all() as DeleteRequestRow[];
+  }
+
+  /** Open delete requests, oldest first (the digest's real query). */
+  listOpenDeleteRequests(): DeleteRequestRow[] {
+    return this.stmt.listOpenDeleteRequests.all() as DeleteRequestRow[];
+  }
+
+  /** Flip an open request to handled; false when unknown or already handled. */
+  markDeleteRequestHandled(id: number, handledAtIso: string): boolean {
+    const info = this.stmt.markDeleteRequestHandled.run(handledAtIso, id);
+    return info.changes > 0;
+  }
+
+  /** A persisted runtime tunable value, or undefined when not overridden. */
+  getTunable(key: string): string | undefined {
+    const row = this.stmt.getTunable.get(key) as { value: string } | undefined;
+    return row?.value;
+  }
+
+  /** Persist (upsert) a runtime tunable override. */
+  setTunable(key: string, value: string): void {
+    this.stmt.setTunable.run(key, value);
+  }
+
+  /** Every persisted runtime tunable row, ordered by key. */
+  listTunables(): TunableRow[] {
+    return this.stmt.listTunables.all() as TunableRow[];
   }
 
   /** Idempotent: safe to call from signal handlers and test teardown. */

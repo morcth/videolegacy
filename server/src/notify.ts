@@ -465,9 +465,18 @@ export function createNotify(deps: NotifyDeps): Notify {
           .join(", ")}`,
       );
     }
-    // Delete requests do not exist yet (Task 12 adds the table + Telegram
-    // caller); the digest renders the honest empty state today.
-    lines.push("  Open delete requests: none");
+    // Task 12's real query: only OPEN requests surface (handled ones are
+    // operator bookkeeping, not pending work).
+    const openDeleteRequests = db.listOpenDeleteRequests();
+    if (openDeleteRequests.length === 0) {
+      lines.push("  Open delete requests: none");
+    } else {
+      lines.push(
+        `  Open delete requests: ${openDeleteRequests.length} — ${openDeleteRequests
+          .map((r) => `${r.person_name} / ${r.take_id}`)
+          .join(", ")}`,
+      );
+    }
 
     const systemEvents = db.listSystemEventsSince(sinceIso);
     const codeSent = systemEvents.filter((e) => e.kind === "code-sent").length;

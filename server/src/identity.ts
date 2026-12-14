@@ -23,6 +23,15 @@ import { realClock, type Clock } from "./timers.js";
 /** The remembered-device cookie's name (spec §6.1a). */
 export const DEVICE_COOKIE_NAME = "vl_dev";
 /**
+ * The tunables-table key for the once-per-device wall (spec: a runtime
+ * flag, default on). Admin writes `tunables["identity.device_wall"]`;
+ * `deviceGate` consults it on every call, falling back to the boot-time
+ * `DEVICE_WALL` env flag when no override is stored — so flipping the
+ * wall is a configuration change that takes effect immediately, no
+ * restart (Task 12's runtime-tunables mechanism).
+ */
+export const DEVICE_WALL_TUNABLE = "identity.device_wall";
+/**
  * A remembered device goes stale after exactly this long without a visit:
  * 365 days — the spec's "~1 year with sliding renewal," NOT the 90 days
  * the owner rejected (twice-a-year recorders are the expected pattern).
@@ -159,8 +168,22 @@ export function createIdentity(deps: IdentityDeps): Identity {
     return new Date(clock.now()).toISOString();
   }
 
+  /**
+   * The live wall flag: a tunables-table override wins over the boot-time
+   * env/config value, read on every gate so the admin's runtime toggle
+   * takes effect without a restart. Unknown/malformed stored values keep
+   * the config fallback (the same fail-closed spirit as boolOr).
+   */
+  function deviceWallEnabled(): boolean {
+    const override = db.getTunable(DEVICE_WALL_TUNABLE);
+    if (override === "true") return true;
+    if (override === "false") return false;
+    return deps.cfg.identity.deviceWall;
+  }
+
   return {
     deviceGate(personId, cookieId) {
+      const wall = deviceWallEnabled();
       if (cookieId === undefined) {
         // No cookie: the first device of a fresh/rotated link (empty
         // registry) registers silently; any other cookie-less visitor is
@@ -168,7 +191,7 @@ export function createIdentity(deps: IdentityDeps): Identity {
         if (db.countDevices(personId) === 0) {
           return "grace";
         }
-        return deps.cfg.identity.deviceWall ? "code-required" : "grace";
+        return wall ? "code-required" : "grace";
       }
       const row = db.getDevice(personId, sha256Hex(cookieId));
       if (row !== undefined && clock.now() - Date.parse(row.last_seen) <= DEVICE_TTL_MS) {
@@ -177,7 +200,7 @@ export function createIdentity(deps: IdentityDeps): Identity {
       // A cookie that matches nothing — another person's shared-iPad
       // cookie, a pre-rotation cookie, or a year-stale one: the device
       // codes once.
-      return deps.cfg.identity.deviceWall ? "code-required" : "grace";
+      return wall ? "code-required" : "grace";
     },
 
     rememberDevice(personId, cookieId) {

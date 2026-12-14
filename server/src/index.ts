@@ -24,7 +24,10 @@ const cfg = loadConfig(process.env);
 // dataDir also roots take files and the mirror from Task 3 on.
 mkdirSync(cfg.dataDir, { recursive: true });
 
-const db = openDb(cfg.dbPath, cfg.baseUrl);
+// The admin token doubles as the key material for the encrypted-at-rest
+// current-link store (Task 12's zero-friction re-send-link); when the env
+// is empty the admin refuses everything and no link ciphertext is stored.
+const db = openDb(cfg.dbPath, cfg.baseUrl, cfg.adminToken);
 
 // The real Drive wiring (Task 10): rclone copy/verify/link + the local
 // mirror under <dataDir>/mirror. Notify (Task 11) is the real Brevo mailer
@@ -67,6 +70,7 @@ const { publicServer, adminServer, ingest } = createHttpServer({
   cfg,
   dataDir: cfg.dataDir,
   identity,
+  notify,
   // finish → enqueue (the plan's immediate trigger): the take flips to
   // finalizing and processing starts now, not at the next poll. Task 4's
   // carry-forward — a throwing or rejecting processTake must never

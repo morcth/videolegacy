@@ -63,8 +63,9 @@ export default async function globalSetup() {
   // Seed via the real store: one person, one active link. The token is
   // minted by Db.issueToken and only its sha256 is stored — the raw token
   // rides the URL this returns, exactly as the admin flow will hand it out.
+  const adminToken = "e2e-admin-token";
   const { openDb } = await import(pathToFileURL(join(repoRoot, "dist/server/src/db.js")).href);
-  const db = openDb(dbPath, baseUrl);
+  const db = openDb(dbPath, baseUrl, adminToken);
   // The email exists so the identity ladder's code emails have somewhere
   // to go (Task 8's e2e spec drives the wall's email-code flow).
   const person = db.createPerson("Mom", "mom@example.com");
@@ -78,6 +79,7 @@ export default async function globalSetup() {
       ...process.env,
       PORT: String(publicPort),
       ADMIN_PORT: String(adminPort),
+      ADMIN_TOKEN: adminToken,
       DATA_DIR: dataDir,
       DB_PATH: dbPath,
       BASE_URL: baseUrl,
@@ -118,6 +120,8 @@ ${serverLog.join("")}`,
 
   process.env.VIDEOLEGACY_E2E_RUNTIME = JSON.stringify({
     baseUrl,
+    adminUrl: `http://127.0.0.1:${adminPort}`,
+    adminToken,
     token,
     personId: person.id,
     dataDir,
