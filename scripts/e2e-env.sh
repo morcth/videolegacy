@@ -22,7 +22,12 @@
 # Task 10 adds rclone to the same recipe: the official release binary from
 # downloads.rclone.org lands at /tmp/rclone/rclone (dev-host tooling only;
 # Task 13's Docker sweep owns the production rclone pin). The server and
-# tests resolve rclone PATH-first with this /tmp fallback.
+# tests resolve rclone PATH-first with this /tmp fallback. The dev-host
+# download is pinned to v1.76.1 (the binary all Task 10 tests ran against)
+# and verified against the official SHA256SUMS published alongside it at
+# https://downloads.rclone.org/v1.76.1/SHA256SUMS — the script downloads
+# both, checks the zip's SHA-256 against that published entry and the
+# pinned digest, and fails loudly on any mismatch.
 #
 # Usage:
 #   scripts/e2e-env.sh            # (re-)create the extraction (needs network)
@@ -35,6 +40,13 @@ set -euo pipefail
 
 ROOT="${FFAPT_ROOT:-/tmp/ffapt}"
 RCLONE_ROOT="${RCLONE_ROOT:-/tmp/rclone}"
+# Pinned dev-host rclone (Task 13 owns the production pin/sweep row).
+RCLONE_VERSION="v1.76.1"
+RCLONE_ASSET="rclone-${RCLONE_VERSION}-linux-amd64.zip"
+RCLONE_DOWNLOAD_BASE="https://downloads.rclone.org/${RCLONE_VERSION}"
+# SHA-256 of $RCLONE_ASSET from the official
+# $RCLONE_DOWNLOAD_BASE/SHA256SUMS (published by the rclone project).
+RCLONE_SHA256="76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31"
 
 # apt, but with all writable state under $ROOT (no root, no touch on the
 # system's dpkg state — it is only READ for the installed-packages view)
@@ -142,16 +154,35 @@ cat > "$ROOT/fontconfig/fonts.conf" << EOF
 </fontconfig>
 EOF
 
-# 5. rclone (Task 10): official release binary, idempotent. The zip
-#    unpacks to rclone-v<version>-linux-amd64/rclone; save just the binary
-#    at $RCLONE_ROOT/rclone. downloads.rclone.org is the official source.
+# 5. rclone (Task 10): pinned official release binary, idempotent. The zip
+#    unpacks to rclone-$RCLONE_VERSION-linux-amd64/rclone; save just the
+#    binary at $RCLONE_ROOT/rclone. downloads.rclone.org is the official
+#    source; SHA256SUMS is downloaded alongside and verified before unzip.
 if [ ! -x "$RCLONE_ROOT/rclone" ] && ! command -v rclone > /dev/null; then
-  echo "installing rclone into $RCLONE_ROOT/rclone…"
+  echo "installing rclone ${RCLONE_VERSION} into $RCLONE_ROOT/rclone…"
   mkdir -p "$RCLONE_ROOT"
   rclone_tmp="$(mktemp -d)"
-  curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o "$rclone_tmp/rclone.zip"
-  unzip -q "$rclone_tmp/rclone.zip" -d "$rclone_tmp"
-  cp "$rclone_tmp"/rclone-v*-linux-amd64/rclone "$RCLONE_ROOT/rclone"
+  curl -fsSL "${RCLONE_DOWNLOAD_BASE}/${RCLONE_ASSET}" -o "$rclone_tmp/$RCLONE_ASSET"
+  curl -fsSL "${RCLONE_DOWNLOAD_BASE}/SHA256SUMS" -o "$rclone_tmp/SHA256SUMS"
+  expected_line="$(grep -E "^[0-9a-f]{64}  ${RCLONE_ASSET}$" "$rclone_tmp/SHA256SUMS" || true)"
+  if [ -z "$expected_line" ]; then
+    echo "ERROR: no SHA256SUMS entry for $RCLONE_ASSET in ${RCLONE_DOWNLOAD_BASE}/SHA256SUMS" >&2
+    rm -rf "$rclone_tmp"
+    exit 1
+  fi
+  published_sha="$(printf '%s\n' "$expected_line" | awk '{print $1}')"
+  if [ "$published_sha" != "$RCLONE_SHA256" ]; then
+    echo "ERROR: published SHA256SUMS digest for $RCLONE_ASSET ($published_sha) does not match the pinned $RCLONE_SHA256" >&2
+    rm -rf "$rclone_tmp"
+    exit 1
+  fi
+  if ! ( cd "$rclone_tmp" && printf '%s  %s\n' "$published_sha" "$RCLONE_ASSET" | sha256sum -c - ); then
+    echo "ERROR: checksum verification failed for $RCLONE_ASSET" >&2
+    rm -rf "$rclone_tmp"
+    exit 1
+  fi
+  unzip -q "$rclone_tmp/$RCLONE_ASSET" -d "$rclone_tmp"
+  cp "$rclone_tmp/rclone-${RCLONE_VERSION}-linux-amd64/rclone" "$RCLONE_ROOT/rclone"
   chmod +x "$RCLONE_ROOT/rclone"
   rm -rf "$rclone_tmp"
 fi

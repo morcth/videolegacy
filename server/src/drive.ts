@@ -23,6 +23,7 @@ import {
   createReadStream,
   existsSync,
   mkdirSync,
+  readdirSync,
   renameSync,
   rmSync,
   statSync,
@@ -253,11 +254,40 @@ async function verifyRemoteWith(local: string, remote: string, rclonePath?: stri
   return info.md5 === localMd5;
 }
 
+/**
+ * Reclaim crash-leftover mirror temp files in one destination directory:
+ * only regular files whose name contains our `.tmp-` marker are removed
+ * (best-effort; non-tmp files are never touched — the never-delete rule).
+ */
+function sweepStaleMirrorTemps(dir: string): void {
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.includes(".tmp-")) {
+      continue;
+    }
+    try {
+      rmSync(join(dir, entry.name), { force: true });
+    } catch {
+      // best-effort; a leftover temp never fails the real write
+    }
+  }
+}
+
 /** Atomically place the mirror copy: temp file in the same dir, then rename. */
 function writeMirrorCopy(local: string, dest: string): void {
   const tmp = `${dest}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   try {
-    mkdirSync(dirname(dest), { recursive: true });
+    const dir = dirname(dest);
+    mkdirSync(dir, { recursive: true });
+    // Sweep stale siblings before creating this write's temp file (a crash
+    // mid-copy leaves `.tmp-*` files behind; the next write to the
+    // directory reclaims them, so they cannot grow without bound).
+    sweepStaleMirrorTemps(dir);
     copyFileSync(local, tmp);
     renameSync(tmp, dest);
   } catch (err) {
@@ -452,9 +482,11 @@ function joinRemote(root: string, rel: string): string {
 export async function reconcileMirror(opts: ReconcileOptions): Promise<ReconcileResult> {
   const result: ReconcileResult = { missingRemote: [], missingLocal: [], drift: [] };
   const takesDir = join(opts.dataDir, "takes");
-  const saved = opts.db.listTakesByStatus("saved");
+  // Saved takes plus failed-share takes (bytes verified + mirrored, only the
+  // link failed); failed-upload and other failed takes stay excluded.
+  const reconcileTakes = opts.db.listMirrorReconcileTakes();
 
-  for (const take of saved) {
+  for (const take of reconcileTakes) {
     const person = opts.db.getPerson(take.person_id);
     if (person === undefined) {
       continue;
@@ -525,8 +557,18 @@ export async function reconcileMirror(opts: ReconcileOptions): Promise<Reconcile
         opts.db.recordEvent(take.id, "mirror-drift", rel);
         continue;
       }
-      const localSize = statSync(localPath).size;
-      const localMd5 = await md5File(localPath);
+      let localSize: number;
+      let localMd5: string;
+      try {
+        localSize = statSync(localPath).size;
+        localMd5 = await md5File(localPath);
+      } catch (err) {
+        // Same per-file guard as the remote branch: record and continue the
+        // walk (one vanishing/unreadable mirror file never aborts the sweep).
+        result.drift.push(rel);
+        opts.db.recordEvent(take.id, "mirror-check-failed", `${rel}: ${errText(err)}`);
+        continue;
+      }
       if (remoteInfo.size !== localSize || remoteInfo.md5 === undefined || remoteInfo.md5 !== localMd5) {
         result.drift.push(rel);
         opts.db.recordEvent(take.id, "mirror-drift", rel);

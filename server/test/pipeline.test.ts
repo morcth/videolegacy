@@ -964,6 +964,47 @@ test("ffmpeg watchdog: kills a hung normalize, records stuck-normalize, saves-wi
   });
 });
 
+test("worker tick containment: throwing requeue stages never block the finalizing pass or reject", async () => {
+  await withEnv(async (env) => {
+    const id = env.seedTake({ kind: "video", file: MP4_FIXTURE });
+    const { drive } = makeFakeDrive();
+    const { notify } = makeFakeNotify();
+    const pipeline = createPipeline({ db: env.db, dataDir: env.dir, drive, notify, log: () => {} });
+    const logs: string[] = [];
+    const throwingStore = {
+      requeueStuckTakes: () => {
+        throw new Error("stuck requeue boom");
+      },
+      requeueRetryableFailedTakes: () => {
+        throw new Error("retry requeue boom");
+      },
+      listTakesByStatus: (status: string) => env.db.listTakesByStatus(status),
+      recordEvent: (takeId: string, kind: string, detail?: string) =>
+        env.db.recordEvent(takeId, kind, detail),
+    } as unknown as Db;
+    const worker = createPipelineWorker({
+      pipeline,
+      db: throwingStore,
+      log: (m) => logs.push(m),
+    });
+
+    await assert.doesNotReject(worker.tick(), "tick must contain requeue-stage store failures");
+    assert.equal(
+      env.db.getTake(id)?.status,
+      "saved",
+      "the finalizing pass must still run after both requeue stages throw",
+    );
+    assert.ok(
+      logs.some((m) => m.includes("stuck-take requeue failed")),
+      `expected the stuck requeue failure log: ${logs.join(" | ")}`,
+    );
+    assert.ok(
+      logs.some((m) => m.includes("failed-take retry requeue failed")),
+      `expected the retry requeue failure log: ${logs.join(" | ")}`,
+    );
+  });
+});
+
 test("same-person same-minute takes get distinct remote paths via the -2 collision slot", async () => {
   await withEnv(async (env) => {
     const firstId = env.seedTake({

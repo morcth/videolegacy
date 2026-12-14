@@ -34,6 +34,21 @@ interface Migration {
 }
 
 /**
+ * The pipeline failure event kinds that decide a failed take's disposition
+ * (the last one on the event log wins). Shared by the retry queue and the
+ * mirror reconcile's failed-share inclusion.
+ */
+const TERMINAL_FAILURE_EVENTS: ReadonlySet<string> = new Set([
+  "failed-probe",
+  "failed-normalize",
+  "stuck-normalize",
+  "empty-take",
+  "take-file-missing",
+  "failed-upload",
+  "failed-share",
+]);
+
+/**
  * Additive migrations: append new entries with increasing ids — never edit
  * or reorder an entry that has shipped.
  */
@@ -804,22 +819,13 @@ export class Db {
    * never touched.
    */
   requeueRetryableFailedTakes(cutoffIso: string): Array<{ id: string; kind: string }> {
-    const terminal = new Set([
-      "failed-probe",
-      "failed-normalize",
-      "stuck-normalize",
-      "empty-take",
-      "take-file-missing",
-      "failed-upload",
-      "failed-share",
-    ]);
     const failed = this.listTakesByStatus("failed");
     const requeued: Array<{ id: string; kind: string }> = [];
     for (const take of failed) {
       const events = this.eventsForTake(take.id);
       let lastFailure: EventRow | undefined;
       for (const event of events) {
-        if (terminal.has(event.kind)) {
+        if (TERMINAL_FAILURE_EVENTS.has(event.kind)) {
           lastFailure = event;
         }
       }
@@ -836,6 +842,32 @@ export class Db {
       }
     }
     return requeued;
+  }
+
+  /**
+   * The takes the weekly mirror reconcile owns: every `saved` take, plus
+   * `failed` takes whose most recent terminal failure is `failed-share` —
+   * their bytes were verified and mirrored, only the link step failed, so
+   * their second-location-of-record copies still belong in the drift sweep.
+   * `failed-upload` (and probe/empty/missing-file failures) stay excluded:
+   * nothing was archived, and the retry queue is their surface.
+   */
+  listMirrorReconcileTakes(): TakeRow[] {
+    const saved = this.listTakesByStatus("saved");
+    const failedShare = this.listTakesByStatus("failed").filter((take) => {
+      const events = this.eventsForTake(take.id);
+      let lastFailure: EventRow | undefined;
+      for (const event of events) {
+        if (TERMINAL_FAILURE_EVENTS.has(event.kind)) {
+          lastFailure = event;
+        }
+      }
+      return lastFailure?.kind === "failed-share";
+    });
+    return [...saved, ...failedShare].sort((a, b) => {
+      if (a.started_at !== b.started_at) return a.started_at < b.started_at ? -1 : 1;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    });
   }
 
   /**

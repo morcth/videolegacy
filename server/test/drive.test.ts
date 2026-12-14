@@ -549,6 +549,203 @@ test("reconcile flags a missing remote file as missingRemote (and still deletes 
   }
 });
 
+test("reconcile includes failed-share archived takes and excludes failed-upload takes", async () => {
+  const remote = makeLocalRemote();
+  const dataDir = mkdtempSync(join(tmpdir(), "videolegacy-reconcile-failedshare-"));
+  const db = openDb(join(dataDir, "test.db"), "http://localhost:9999");
+  try {
+    const person = db.createPerson("Mom");
+    const takesDir = join(dataDir, "takes");
+    mkdirSync(takesDir, { recursive: true });
+
+    // A take that uploaded + verified + mirrored, then failed at the link step.
+    const shareId = "takeid0000000011";
+    const shareStartedAt = "2026-12-13T14:30:00.000Z";
+    db.insertTake({
+      id: shareId,
+      personId: person.id,
+      kind: "video",
+      status: "failed",
+      startedAt: shareStartedAt,
+      lastSeenAt: shareStartedAt,
+    });
+    db.recordEvent(shareId, "failed-share", `${LINK_NOT_SUPPORTED_MARKER}: local remote`);
+    const shareOriginal = join(takesDir, shareId);
+    copyFileSync(MP4_FIXTURE, shareOriginal);
+    const shareTake = db.getTake(shareId);
+    assert.ok(shareTake !== undefined);
+    const shareProbe = await probe(shareOriginal);
+    const shareArchiveRel = remotePathFor(person, shareTake, "archive", shareProbe);
+    const shareSidecarRel = remotePathFor(person, shareTake, "sidecar", shareProbe);
+    const mirrorRoot = mirrorRootFor(dataDir);
+    for (const rel of [shareArchiveRel, shareSidecarRel]) {
+      for (const root of [mirrorRoot, remote.remoteRoot]) {
+        const full = join(root, rel);
+        mkdirSync(dirname(full), { recursive: true });
+        writeFileSync(full, "uploaded bytes");
+      }
+    }
+    // Delete the failed-share take's mirror archive → it must be flagged.
+    rmSync(join(mirrorRoot, shareArchiveRel));
+
+    // A take that never uploaded (failed-upload) must stay out of the sweep.
+    const uploadId = "takeid0000000012";
+    const uploadStartedAt = "2026-12-13T14:35:00.000Z";
+    db.insertTake({
+      id: uploadId,
+      personId: person.id,
+      kind: "video",
+      status: "failed",
+      startedAt: uploadStartedAt,
+      lastSeenAt: uploadStartedAt,
+    });
+    db.recordEvent(uploadId, "failed-upload", "drive quota exceeded");
+    copyFileSync(MP4_FIXTURE, join(takesDir, uploadId));
+
+    const result = await withRcloneConfigAsync(remote.config, () =>
+      reconcileMirror({ db, dataDir, mirrorRoot, remoteRoot: "test:" }),
+    );
+    assert.deepEqual(result.missingLocal, [shareArchiveRel]);
+    assert.deepEqual(result.missingRemote, []);
+    assert.deepEqual(result.drift, []);
+    assert.ok(
+      !result.missingLocal.concat(result.missingRemote, result.drift).some((p) => p.includes("1435")),
+      "the failed-upload take must not be swept",
+    );
+    const shareEvents = db.eventsForTake(shareId).map((e) => e.kind);
+    assert.ok(shareEvents.includes("mirror-missing-local"), `events: ${JSON.stringify(shareEvents)}`);
+    assert.deepEqual(
+      db.eventsForTake(uploadId).map((e) => e.kind),
+      ["failed-upload"],
+      "a failed-upload take must produce NO reconcile events (only its original failure event remains)",
+    );
+  } finally {
+    db.close();
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(remote.dir, { recursive: true, force: true });
+  }
+});
+
+test("reconcile records mirror-check-failed for a local read error and continues the walk", async () => {
+  const remote = makeLocalRemote();
+  const dataDir = mkdtempSync(join(tmpdir(), "videolegacy-reconcile-localerr-"));
+  const db = openDb(join(dataDir, "test.db"), "http://localhost:9999");
+  try {
+    const person = db.createPerson("Mom");
+    const takesDir = join(dataDir, "takes");
+    mkdirSync(takesDir, { recursive: true });
+    const mirrorRoot = mirrorRootFor(dataDir);
+
+    const setupSaved = async (
+      id: string,
+      startedAt: string,
+    ): Promise<{ archiveRel: string; sidecarRel: string }> => {
+      db.insertTake({
+        id,
+        personId: person.id,
+        kind: "video",
+        status: "saved",
+        startedAt,
+        lastSeenAt: startedAt,
+        watchUrl: "https://drive.example/watch",
+      });
+      const original = join(takesDir, id);
+      copyFileSync(MP4_FIXTURE, original);
+      const take = db.getTake(id);
+      assert.ok(take !== undefined);
+      const p = await probe(original);
+      return {
+        archiveRel: remotePathFor(person, take, "archive", p),
+        sidecarRel: remotePathFor(person, take, "sidecar", p),
+      };
+    };
+
+    // First take: local mirror archive path is a directory → reading it as a
+    // file fails (EISDIR), deterministically even as root.
+    const firstId = "takeid0000000021";
+    const first = await setupSaved(firstId, "2026-12-13T14:40:00.000Z");
+    const firstMirrorArchive = join(mirrorRoot, first.archiveRel);
+    mkdirSync(firstMirrorArchive, { recursive: true });
+    const firstRemoteArchive = join(remote.remoteRoot, first.archiveRel);
+    mkdirSync(dirname(firstRemoteArchive), { recursive: true });
+    writeFileSync(firstRemoteArchive, "remote bytes");
+    const firstMirrorSidecar = join(mirrorRoot, first.sidecarRel);
+    mkdirSync(dirname(firstMirrorSidecar), { recursive: true });
+    writeFileSync(firstMirrorSidecar, "{\"ok\":true}\n");
+    const firstRemoteSidecar = join(remote.remoteRoot, first.sidecarRel);
+    mkdirSync(dirname(firstRemoteSidecar), { recursive: true });
+    writeFileSync(firstRemoteSidecar, "{\"ok\":true}\n");
+
+    // Second take: mirror sidecar missing — must still be reconciled after
+    // the first take's local read error.
+    const secondId = "takeid0000000022";
+    const second = await setupSaved(secondId, "2026-12-13T14:45:00.000Z");
+    for (const root of [mirrorRoot, remote.remoteRoot]) {
+      const full = join(root, second.archiveRel);
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, "bytes");
+    }
+    const secondRemoteSidecar = join(remote.remoteRoot, second.sidecarRel);
+    mkdirSync(dirname(secondRemoteSidecar), { recursive: true });
+    writeFileSync(secondRemoteSidecar, "{\"ok\":true}\n");
+
+    const result = await withRcloneConfigAsync(remote.config, () =>
+      reconcileMirror({ db, dataDir, mirrorRoot, remoteRoot: "test:" }),
+    );
+    assert.deepEqual(result.missingLocal, [second.sidecarRel]);
+    assert.ok(result.drift.includes(first.archiveRel), `drift: ${JSON.stringify(result.drift)}`);
+    const firstEvents = db.eventsForTake(firstId);
+    const checkFailed = firstEvents.find((e) => e.kind === "mirror-check-failed");
+    assert.ok(checkFailed !== undefined, `events: ${JSON.stringify(firstEvents)}`);
+    assert.ok(checkFailed.detail?.includes(first.archiveRel));
+    const secondEvents = db.eventsForTake(secondId).map((e) => e.kind);
+    assert.ok(
+      secondEvents.includes("mirror-missing-local"),
+      `subsequent take must still be reconciled: ${JSON.stringify(secondEvents)}`,
+    );
+  } finally {
+    db.close();
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(remote.dir, { recursive: true, force: true });
+  }
+});
+
+test("mirror write sweeps stale .tmp-* siblings and leaves non-tmp files untouched", async () => {
+  const remote = makeLocalRemote();
+  const dataDir = mkdtempSync(join(tmpdir(), "videolegacy-drive-tmpsweep-"));
+  const localDir = mkdtempSync(join(tmpdir(), "videolegacy-drive-tmpsrc-"));
+  try {
+    const local = join(localDir, "src.mp4");
+    writeFileSync(local, "fresh bytes\n");
+    const cfg = loadConfig({ DATA_DIR: dataDir, RCLONE_REMOTE: "test" });
+    const drive = createDrive(cfg);
+    const rel = "Family Stories/Mom/2026/2026-12-13 1430 — video.mp4";
+    const mirrorFile = join(mirrorRootFor(dataDir), rel);
+    const destDir = dirname(mirrorFile);
+
+    await withRcloneConfigAsync(remote.config, async () => {
+      await drive.copyToDrive(local, rel);
+      const stale = `${mirrorFile}.tmp-999999-1700000000000-deadbeef`;
+      const otherStale = join(destDir, "another — video.json.tmp-1-2-abc123");
+      const nonTmp = join(destDir, "notes.txt");
+      writeFileSync(stale, "stale temp bytes");
+      writeFileSync(otherStale, "stale temp bytes");
+      writeFileSync(nonTmp, "keep me");
+
+      await drive.copyToDrive(local, rel);
+      assert.equal(existsSync(stale), false, "the stale .tmp-* sibling must be reclaimed");
+      assert.equal(existsSync(otherStale), false, "all stale .tmp-* siblings are swept");
+      assert.equal(existsSync(nonTmp), true, "non-tmp files are never touched");
+      assert.equal(readFileSync(nonTmp, "utf8"), "keep me");
+      assert.equal(readFileSync(mirrorFile, "utf8"), "fresh bytes\n");
+    });
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(localDir, { recursive: true, force: true });
+    rmSync(remote.dir, { recursive: true, force: true });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // The real drive wired into the pipeline — progresses past failed-upload.
 // ---------------------------------------------------------------------------
