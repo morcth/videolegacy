@@ -937,6 +937,20 @@ export class Db {
   }
 
   /**
+   * Takes sitting in staged/normalizing/uploading whose current status is
+   * older than `cutoffIso` (`status_at < cutoff`) — the weekly digest's
+   * "Stuck staging" list and the worker's requeue candidates share this
+   * exact query, so the digest honours Task 10's `status_at` age
+   * distinction rather than reporting healthy in-flight takes as stuck.
+   */
+  listStuckPipelineTakes(cutoffIso: string): Array<{ id: string; status: string }> {
+    return this.stmt.listStuckPipelineTakes.all(cutoffIso) as Array<{
+      id: string;
+      status: string;
+    }>;
+  }
+
+  /**
    * Re-queue takes left mid-pipeline (staged/normalizing/uploading) past
    * the cutoff: set them back to `finalizing` so the pipeline's atomic
    * claim can re-process them. Returns the takes whose status changed.

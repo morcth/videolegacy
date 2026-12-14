@@ -18,6 +18,7 @@ import { loadConfig, type Config } from "../src/config.js";
 import { openDb, type Db, type TakeRow } from "../src/db.js";
 import { createIdentity } from "../src/identity.js";
 import { rclone as realRclone } from "../src/drive.js";
+import { STUCK_PIPELINE_MS } from "../src/pipeline.js";
 import {
   ANNUAL_REMINDER_LAST_SENT_KEY,
   BACKUP_LAST_DAY_KEY,
@@ -165,6 +166,16 @@ function seedTake(
   const stored = db.getTake(id);
   assert.ok(stored !== undefined);
   return stored;
+}
+
+/** Raw SQL against the fixture's file (the identity/db test seeding idiom). */
+function rawRun(dbPath: string, sql: string, ...params: unknown[]): void {
+  const raw = new Database(dbPath);
+  try {
+    raw.prepare(sql).run(...params);
+  } finally {
+    raw.close();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -429,13 +440,20 @@ test("digest fixture renders people, 60+ marker, stuck staging, empty delete-req
         startedAt: iso(MONDAY_8 - 75 * DAY_MS),
         duration: 5 * 60_000,
       });
-      // Stuck in-flight take (staged/normalizing/uploading surface).
+      // Stuck in-flight take (staged/normalizing/uploading surface): its
+      // status was entered 20 minutes ago — past STUCK_PIPELINE_MS (15 min).
       seedTake(h.db, mom.id, {
         id: "stuckTake00000001",
         status: "uploading",
         startedAt: iso(MONDAY_8 - 60 * 60_000),
         duration: null,
       });
+      rawRun(
+        h.dbPath,
+        "UPDATE takes SET status_at = ? WHERE id = ?",
+        iso(MONDAY_8 - 20 * 60_000),
+        "stuckTake00000001",
+      );
 
       // New device for Mom within the week (digest new-device flag).
       h.db.rememberDevice(mom.id, "newDeviceHash", iso(MONDAY_8 - 2 * DAY_MS));
@@ -529,6 +547,243 @@ test("digest fixture renders people, 60+ marker, stuck staging, empty delete-req
     },
     { clock },
   );
+});
+
+// ---------------------------------------------------------------------------
+// Finding fixes — round 1.
+// ---------------------------------------------------------------------------
+
+test("digest Stuck staging uses STUCK_PIPELINE_MS (15 min) age: 5-min in-flight excluded, 20-min listed, boundary pinned", async () => {
+  const clock = new FakeClock(MONDAY_8);
+  await withNotify(
+    async (h) => {
+      const mom = h.db.createPerson("Mom", "mom@example.com");
+      const seed = (id: string, status: string, minutesAgo: number, statusAgeMs: number): void => {
+        seedTake(h.db, mom.id, {
+          id,
+          status,
+          startedAt: iso(MONDAY_8 - minutesAgo * 60_000),
+          duration: null,
+        });
+        rawRun(
+          h.dbPath,
+          "UPDATE takes SET status_at = ? WHERE id = ?",
+          iso(MONDAY_8 - statusAgeMs),
+          id,
+        );
+      };
+      // In flight only 5 minutes: NOT stuck.
+      seed("freshFive0000001", "normalizing", 20, 5 * 60_000);
+      // 20 minutes in the same status: STUCK.
+      seed("staleTwenty00001", "uploading", 40, 20 * 60_000);
+      // Boundary: exactly STUCK_PIPELINE_MS old is not older than the cutoff.
+      seed("boundaryFresh001", "staged", 10, STUCK_PIPELINE_MS);
+      // Boundary: 1 ms past STUCK_PIPELINE_MS is stuck.
+      seed("boundaryStuck001", "staged", 30, STUCK_PIPELINE_MS + 1);
+
+      await h.notify.sendDigest();
+      assert.equal(h.sent.length, 1);
+      const text = h.sent[0].text;
+      assert.match(
+        text,
+        /Stuck staging: 2 — staleTwenty00001 \[uploading\], boundaryStuck001 \[staged\]/,
+      );
+      assert.ok(!text.includes("freshFive0000001"), "a 5-min in-flight take is not stuck");
+      assert.ok(!text.includes("boundaryFresh001"), "exactly 15 min old is not older than the cutoff");
+    },
+    { clock },
+  );
+});
+
+test("backupNightly failure records one backup-failed system event per local day; digest incidents include it", async () => {
+  const day1 = new Date(2026, 11, 14, 23, 0, 0, 0).getTime();
+  const day2 = new Date(2026, 11, 15, 23, 0, 0, 0).getTime();
+  const clock = new FakeClock(day1);
+  await withNotify(
+    async (h) => {
+      // First failure of the day records exactly one system event.
+      await assert.rejects(() => h.notify.backupNightly(), /token expired/);
+      const failedEvents = () => h.db.listSystemEvents().filter((e) => e.kind === "backup-failed");
+      assert.equal(failedEvents().length, 1);
+      assert.match(failedEvents()[0].detail ?? "", /token expired/);
+      assert.equal(failedEvents()[0].at, iso(day1));
+
+      // A 60s retry on the same local day does NOT duplicate the event.
+      clock.advance(60_000);
+      await assert.rejects(() => h.notify.backupNightly(), /token expired/);
+      assert.equal(failedEvents().length, 1, "same-day retry dedupes backup-failed");
+
+      // The digest's incidents section surfaces it.
+      await h.notify.sendDigest();
+      assert.equal(h.sent.length, 1);
+      assert.match(h.sent[0].text, /backup-failed/);
+      assert.match(h.sent[0].text, /system backup-failed: 1/);
+
+      // Next local day: a fresh failure records a fresh event.
+      clock.set(day2);
+      await assert.rejects(() => h.notify.backupNightly(), /token expired/);
+      assert.equal(failedEvents().length, 2, "a new day records a new backup-failed event");
+    },
+    {
+      clock,
+      rclone: async () => {
+        throw new Error("rclone failed: token expired");
+      },
+    },
+  );
+});
+
+test("null-duration saved takes coalesce to the 1-minute floor in BOTH arrival email and digest", async () => {
+  const clock = new FakeClock(MONDAY_8);
+  await withNotify(
+    async (h) => {
+      const mom = h.db.createPerson("Mom", "mom@example.com");
+      const take = seedTake(h.db, mom.id, {
+        id: "nullDurTake00001",
+        startedAt: iso(MONDAY_8 - DAY_MS),
+        duration: null,
+      });
+
+      await h.notify.sendArrivalEmail(take, mom, "known");
+      assert.equal(h.sent.length, 1);
+      assert.match(
+        h.sent[0].subject,
+        /^Mom recorded 1 minute — Family Stories\/Mom\/2026\//,
+      );
+      assert.match(h.sent[0].text, /1 minute/);
+
+      await h.notify.sendDigest();
+      assert.equal(h.sent.length, 2);
+      assert.match(h.sent[1].text, /Mom: 1 take this week, 1 minute/);
+    },
+    { clock },
+  );
+});
+
+test("unconfigured digest send skips before building (no subject log) and leaves digest + annual-reminder markers unset; a later configured call sends", async () => {
+  const clock = new FakeClock(MONDAY_8);
+  let configured = false;
+  const sent: MailMessage[] = [];
+  const mailer: Mailer = {
+    get configured() {
+      return configured;
+    },
+    async send(message: MailMessage): Promise<void> {
+      sent.push(message);
+    },
+  };
+  await withNotify(
+    async (h) => {
+      await h.notify.sendDigest();
+      assert.equal(sent.length, 0);
+      assert.equal(h.db.getSystemState(DIGEST_LAST_SENT_KEY), undefined);
+      assert.equal(h.db.getSystemState(ANNUAL_REMINDER_LAST_SENT_KEY), undefined);
+      assert.ok(
+        h.logs.some((line) => /digest mail not configured/.test(line)),
+        `expected the digest fast-path skip line, got: ${h.logs.join(" | ")}`,
+      );
+      assert.ok(
+        !h.logs.join("\n").includes("weekly digest — 2026-12-14"),
+        "fast-path skip must happen before building/logging the digest subject",
+      );
+
+      // Same day, config fixed: markers are still unset, so it sends now.
+      configured = true;
+      await h.notify.sendDigest();
+      assert.equal(sent.length, 1);
+      assert.equal(h.db.getSystemState(DIGEST_LAST_SENT_KEY), iso(MONDAY_8));
+      assert.equal(h.db.getSystemState(ANNUAL_REMINDER_LAST_SENT_KEY), iso(MONDAY_8));
+    },
+    { clock, mailer },
+  );
+});
+
+test("empty SMTP_TO also takes the digest fast-path skip and leaves markers unset", async () => {
+  const clock = new FakeClock(MONDAY_8);
+  await withNotify(
+    async (h) => {
+      await h.notify.sendDigest();
+      assert.equal(h.sent.length, 0);
+      assert.equal(h.db.getSystemState(DIGEST_LAST_SENT_KEY), undefined);
+      assert.equal(h.db.getSystemState(ANNUAL_REMINDER_LAST_SENT_KEY), undefined);
+      assert.ok(h.logs.some((line) => /digest mail not configured/.test(line)));
+    },
+    { clock, cfg: { smtp: { ...testCfg().smtp, to: "" } }, mailer: { configured: true, async send() { throw new Error("must not send"); } } },
+  );
+});
+
+test("rejecting digest mailer.send leaves digest + annual-reminder markers unset", async () => {
+  const clock = new FakeClock(MONDAY_8);
+  let fail = true;
+  const sent: MailMessage[] = [];
+  const mailer: Mailer = {
+    configured: true,
+    async send(message: MailMessage): Promise<void> {
+      if (fail) throw new Error("smtp down");
+      sent.push(message);
+    },
+  };
+  await withNotify(
+    async (h) => {
+      await assert.rejects(() => h.notify.sendDigest(), /smtp down/);
+      assert.equal(h.db.getSystemState(DIGEST_LAST_SENT_KEY), undefined);
+      assert.equal(h.db.getSystemState(ANNUAL_REMINDER_LAST_SENT_KEY), undefined);
+
+      fail = false;
+      await h.notify.sendDigest();
+      assert.equal(sent.length, 1);
+      assert.equal(h.db.getSystemState(DIGEST_LAST_SENT_KEY), iso(MONDAY_8));
+    },
+    { clock, mailer },
+  );
+});
+
+test("sendDigest is self-idempotent under concurrency: two overlapping calls send once", async () => {
+  const clock = new FakeClock(MONDAY_8);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const sent: MailMessage[] = [];
+  const mailer: Mailer = {
+    configured: true,
+    async send(message: MailMessage): Promise<void> {
+      sent.push(message);
+      await gate;
+    },
+  };
+  await withNotify(
+    async (h) => {
+      const p1 = h.notify.sendDigest();
+      const p2 = h.notify.sendDigest();
+      release();
+      await Promise.all([p1, p2]);
+      assert.equal(sent.length, 1, "a concurrent call is a no-op while one send is in flight");
+      assert.equal(h.db.getSystemState(DIGEST_LAST_SENT_KEY), iso(MONDAY_8));
+    },
+    { clock, mailer },
+  );
+});
+
+test("reconcile-failed recording is day-deduped (same-day retries do not accumulate duplicate system events)", async () => {
+  await withNotify(async (h) => {
+    const mod = (await import("../src/notify.js")) as Record<string, unknown>;
+    const record = mod.recordReconcileFailureOnce as
+      | ((db: Db, day: string, detail: string, atIso: string) => void)
+      | undefined;
+    assert.equal(typeof record, "function", "recordReconcileFailureOnce must be exported");
+    record!(h.db, "2026-12-14", "rclone auth failed", iso(MONDAY_8));
+    record!(h.db, "2026-12-14", "rclone auth failed", iso(MONDAY_8 + 60_000));
+    const failures = () => h.db.listSystemEvents().filter((e) => e.kind === "reconcile-failed");
+    assert.equal(failures().length, 1, "same-day reconcile failures record once");
+    record!(h.db, "2026-12-21", "rclone auth failed", iso(MONDAY_8 + 7 * DAY_MS));
+    assert.equal(failures().length, 2, "a new day records a new failure event");
+  });
+});
+
+test("index.ts uses the day-deduped reconcile-failed recorder and backup-failure path is wired", () => {
+  const indexSrc = readFileSync(join(repoRoot, "server/src/index.ts"), "utf8");
+  assert.match(indexSrc, /recordReconcileFailureOnce\(/);
 });
 
 // ---------------------------------------------------------------------------

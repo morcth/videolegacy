@@ -18,6 +18,7 @@ import { join } from "node:path";
 import type { Config } from "./config.js";
 import type { Db, Person, TakeRow } from "./db.js";
 import { mirrorRootFor, rclone } from "./drive.js";
+import { STUCK_PIPELINE_MS } from "./pipeline.js";
 import { realClock, type Clock } from "./timers.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -33,7 +34,27 @@ export const DIGEST_WINDOW_MS = 7 * DAY_MS;
 export const DIGEST_LAST_SENT_KEY = "digest:last-sent";
 export const ANNUAL_REMINDER_LAST_SENT_KEY = "annual-reminder:last-sent";
 export const BACKUP_LAST_DAY_KEY = "backup:last-day";
+export const BACKUP_FAILED_LAST_DAY_KEY = "backup-failed:last-day";
 export const RECONCILE_LAST_DAY_KEY = "mirror-reconcile:last-day";
+export const RECONCILE_FAILED_LAST_DAY_KEY = "mirror-reconcile-failed:last-day";
+
+/**
+ * Record a reconcile failure at most once per local day (the 60 s timer
+ * retries a failed reconcile every minute until it succeeds or the day's
+ * digest has gone out; the incident log must not flood with duplicates).
+ */
+export function recordReconcileFailureOnce(
+  db: Db,
+  day: string,
+  detail: string,
+  atIso: string,
+): void {
+  if (db.getSystemState(RECONCILE_FAILED_LAST_DAY_KEY) === day) {
+    return;
+  }
+  db.recordSystemEvent("reconcile-failed", detail, atIso);
+  db.setSystemState(RECONCILE_FAILED_LAST_DAY_KEY, day);
+}
 
 /**
  * The annual archive-account sign-in reminder fires when its last send is
@@ -301,6 +322,11 @@ export function createNotify(deps: NotifyDeps): Notify {
     return true;
   }
 
+  // Self-idempotence: a concurrent sendDigest call (timer + a future admin
+  // resend, etc.) returns immediately instead of double-sending; the
+  // persisted same-day marker remains the cross-process/restart guard.
+  let digestSending = false;
+
   function determineDeviceSeen(take: TakeRow, person: Person): "new" | "known" {
     const started = Date.parse(take.started_at);
     if (!Number.isFinite(started)) return "known";
@@ -388,9 +414,9 @@ export function createNotify(deps: NotifyDeps): Notify {
         const ms = Date.parse(t.started_at);
         return Number.isFinite(ms) && ms >= weekStart && ms <= now;
       });
-      const weekMinutes = Math.round(
-        weekTakes.reduce((sum, t) => sum + (t.duration ?? 0), 0) / 60_000,
-      );
+      // Same per-take minute convention as the arrival email: a saved take
+      // is at least one minute happened (null duration coalesces to 1).
+      const weekMinutes = weekTakes.reduce((sum, t) => sum + minutesFor(t.duration), 0);
       const latest = saved.length > 0 ? saved[0] : undefined;
       let line =
         `  ${person.name}: ${plural(weekTakes.length, "take")} this week, ` +
@@ -424,14 +450,17 @@ export function createNotify(deps: NotifyDeps): Notify {
 
     // System section.
     lines.push("", "System");
-    const inFlight = ["staged", "normalizing", "uploading"].flatMap((status) =>
-      db.listTakesByStatus(status),
-    );
-    if (inFlight.length === 0) {
+    // Same age distinction the worker uses (Task 10): only takes whose
+    // current status is older than STUCK_PIPELINE_MS (15 min, imported —
+    // no duplicated constant) count as "stuck"; healthy in-flight takes
+    // mid-pipeline are not reported as stuck.
+    const stuckCutoffIso = new Date(now - STUCK_PIPELINE_MS).toISOString();
+    const stuck = db.listStuckPipelineTakes(stuckCutoffIso);
+    if (stuck.length === 0) {
       lines.push("  Stuck staging: none");
     } else {
       lines.push(
-        `  Stuck staging: ${inFlight.length} — ${inFlight
+        `  Stuck staging: ${stuck.length} — ${stuck
           .map((t) => `${t.id} [${t.status}]`)
           .join(", ")}`,
       );
@@ -516,20 +545,36 @@ export function createNotify(deps: NotifyDeps): Notify {
   }
 
   async function sendDigest(): Promise<void> {
-    const now = clock.now();
-    if (digestSentOn(db, now)) {
-      log("notify: digest already sent today — skipped");
+    if (digestSending) {
+      log("notify: digest send already in flight — skipped");
       return;
     }
-    const text = buildDigest(now);
-    const subject = `Family Stories — weekly digest — ${localDayKey(now)}`;
-    const sent = await deliver(cfg.smtp.to, subject, text);
-    if (!sent) return;
-    const nowIso = new Date(now).toISOString();
-    const reminderIncluded = annualReminderDue(now);
-    db.setSystemState(DIGEST_LAST_SENT_KEY, nowIso);
-    if (reminderIncluded) {
-      db.setSystemState(ANNUAL_REMINDER_LAST_SENT_KEY, nowIso);
+    digestSending = true;
+    try {
+      const now = clock.now();
+      // Fast-path: no mail configuration or no recipient -> skip BEFORE
+      // building the digest (which walks takes/ and mirror/) and before
+      // touching any marker, so a later configured call still sends.
+      if (!mailer.configured || cfg.smtp.to.trim() === "") {
+        log("notify: digest mail not configured — skipped");
+        return;
+      }
+      if (digestSentOn(db, now)) {
+        log("notify: digest already sent today — skipped");
+        return;
+      }
+      const text = buildDigest(now);
+      const subject = `Family Stories — weekly digest — ${localDayKey(now)}`;
+      const sent = await deliver(cfg.smtp.to, subject, text);
+      if (!sent) return;
+      const nowIso = new Date(now).toISOString();
+      const reminderIncluded = annualReminderDue(now);
+      db.setSystemState(DIGEST_LAST_SENT_KEY, nowIso);
+      if (reminderIncluded) {
+        db.setSystemState(ANNUAL_REMINDER_LAST_SENT_KEY, nowIso);
+      }
+    } finally {
+      digestSending = false;
     }
   }
 
@@ -610,6 +655,23 @@ export function createNotify(deps: NotifyDeps): Notify {
         "8M",
       ]);
       db.setSystemState(BACKUP_LAST_DAY_KEY, day);
+    } catch (err) {
+      // Surface the failure in the digest's incidents once per local day
+      // (the 60 s timer retries; an expired Drive token may fail for weeks,
+      // so one event per day is the honest signal without flooding).
+      try {
+        if (db.getSystemState(BACKUP_FAILED_LAST_DAY_KEY) !== day) {
+          db.recordSystemEvent(
+            "backup-failed",
+            `${day}: ${err instanceof Error ? err.message : String(err)}`,
+            new Date(now).toISOString(),
+          );
+          db.setSystemState(BACKUP_FAILED_LAST_DAY_KEY, day);
+        }
+      } catch {
+        // reporting must never mask the original backup failure
+      }
+      throw err;
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

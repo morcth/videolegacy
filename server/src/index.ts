@@ -13,6 +13,7 @@ import {
   isMondayDigestDue,
   isNightlyBackupWindow,
   localDayKey,
+  recordReconcileFailureOnce,
 } from "./notify.js";
 import { createPipeline, createPipelineWorker } from "./pipeline.js";
 import { realClock } from "./timers.js";
@@ -155,8 +156,9 @@ try {
         } catch (err) {
           console.error(`weekly reconcile failed: ${err instanceof Error ? err.message : String(err)}`);
           try {
-            db.recordSystemEvent(
-              "reconcile-failed",
+            recordReconcileFailureOnce(
+              db,
+              day,
               err instanceof Error ? err.message : String(err),
               new Date(realClock.now()).toISOString(),
             );
