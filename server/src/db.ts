@@ -192,6 +192,33 @@ const MIGRATIONS: readonly Migration[] = [
       UPDATE takes SET status_at = started_at WHERE status_at IS NULL;
     `,
   },
+  {
+    id: 8,
+    name: "system_state_and_events",
+    // Task 11, additive: system-level facts that belong to no take —
+    // system_state is a tiny key/value store (digest last-sent day,
+    // annual-reminder last-sent, nightly-backup last day); system_events
+    // is the append-only operator log for cross-take occurrences
+    // (code-sent/code-completed from the identity ladder, boot-time
+    // incidents like rclone-missing, schedule failures). Per-take events
+    // stay in `events`; `at` is always stamped by the caller's injected
+    // clock (never a SQL default) so fake-clock tests stay deterministic.
+    sql: `
+      CREATE TABLE system_state (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+
+      CREATE TABLE system_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        detail TEXT,
+        at TEXT NOT NULL
+      );
+
+      CREATE INDEX idx_system_events_at ON system_events(at);
+    `,
+  },
 ];
 
 interface TokenRow {
@@ -275,9 +302,23 @@ export interface EventRow {
   at: string;
 }
 
+/**
+ * One system-level event (Task 11, migration 8): the non-take-scoped part
+ * of the operator log — recovery `code-sent` / `code-completed`, boot or
+ * schedule incidents (`rclone-missing`, `reconcile-failed`). `detail` is
+ * operator context (a person id or an error line), never a raw code.
+ */
+export interface SystemEventRow {
+  id: number;
+  kind: string;
+  detail: string | null;
+  at: string;
+}
+
 interface Statements {
   createPerson: Database.Statement;
   getPerson: Database.Statement;
+  listPeople: Database.Statement;
   setPersonEmail: Database.Statement;
   insertToken: Database.Statement;
   deactivatePersonTokens: Database.Statement;
@@ -313,7 +354,16 @@ interface Statements {
   backfillTakeDuration: Database.Statement;
   listTakesByStatus: Database.Statement;
   insertEvent: Database.Statement;
+  insertEventAt: Database.Statement;
   listEventsForTake: Database.Statement;
+  listEventsSince: Database.Statement;
+  listAllEvents: Database.Statement;
+  listDevicesForPerson: Database.Statement;
+  insertSystemEvent: Database.Statement;
+  listSystemEvents: Database.Statement;
+  listSystemEventsSince: Database.Statement;
+  getSystemState: Database.Statement;
+  setSystemState: Database.Statement;
   listTakesInStamp: Database.Statement;
   listStuckPipelineTakes: Database.Statement;
   setTakeFinalizingIfStatus: Database.Statement;
@@ -364,6 +414,9 @@ export class Db {
       getPerson: this.db.prepare(
         "SELECT id, name, email, slug, revoked FROM people WHERE id = ?",
       ),
+      listPeople: this.db.prepare(
+        "SELECT id, name, email, slug, revoked FROM people ORDER BY id",
+      ),
       setPersonEmail: this.db.prepare("UPDATE people SET email = ? WHERE id = ?"),
       insertToken: this.db.prepare(
         "INSERT INTO tokens (person_id, hash, slug) VALUES (?, ?, ?)",
@@ -387,8 +440,8 @@ export class Db {
         ORDER BY started_at DESC
       `),
       insertTake: this.db.prepare(
-        `INSERT INTO takes (id, person_id, kind, status, started_at, bytes, mime, watch_url, last_seen_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO takes (id, person_id, kind, status, started_at, bytes, mime, watch_url, last_seen_at, duration)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ),
       getTake: this.db.prepare(
         "SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url, last_seen_at, duration FROM takes WHERE id = ?",
@@ -478,8 +531,33 @@ export class Db {
       insertEvent: this.db.prepare(
         "INSERT INTO events (take_id, kind, detail) VALUES (?, ?, ?)",
       ),
+      insertEventAt: this.db.prepare(
+        "INSERT INTO events (take_id, kind, detail, at) VALUES (?, ?, ?, ?)",
+      ),
       listEventsForTake: this.db.prepare(
         "SELECT id, take_id, kind, detail, at FROM events WHERE take_id = ? ORDER BY id",
+      ),
+      listEventsSince: this.db.prepare(
+        "SELECT id, take_id, kind, detail, at FROM events WHERE at >= ? ORDER BY id",
+      ),
+      listAllEvents: this.db.prepare(
+        "SELECT id, take_id, kind, detail, at FROM events ORDER BY id",
+      ),
+      listDevicesForPerson: this.db.prepare(
+        "SELECT person_id, hash, first_seen, last_seen FROM devices WHERE person_id = ? ORDER BY first_seen, id",
+      ),
+      insertSystemEvent: this.db.prepare(
+        "INSERT INTO system_events (kind, detail, at) VALUES (?, ?, ?)",
+      ),
+      listSystemEvents: this.db.prepare(
+        "SELECT id, kind, detail, at FROM system_events ORDER BY id",
+      ),
+      listSystemEventsSince: this.db.prepare(
+        "SELECT id, kind, detail, at FROM system_events WHERE at >= ? ORDER BY id",
+      ),
+      getSystemState: this.db.prepare("SELECT value FROM system_state WHERE key = ?"),
+      setSystemState: this.db.prepare(
+        "INSERT INTO system_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
       ),
       listTakesInStamp: this.db.prepare(`
         SELECT id FROM takes
@@ -554,6 +632,16 @@ export class Db {
   getPerson(id: number): Person | undefined {
     const row = this.stmt.getPerson.get(id) as PersonRow | undefined;
     return row === undefined ? undefined : toPerson(row);
+  }
+
+  /** Every person row, oldest first (the weekly digest's roster). */
+  listPeople(): Person[] {
+    return (this.stmt.listPeople.all() as PersonRow[]).map(toPerson);
+  }
+
+  /** Every remembered-device row for one person, oldest first_seen first. */
+  listDevicesForPerson(personId: number): DeviceRow[] {
+    return this.stmt.listDevicesForPerson.all(personId) as DeviceRow[];
   }
 
   /**
@@ -647,6 +735,7 @@ export class Db {
     bytes?: number;
     mime?: string | null;
     watchUrl?: string | null;
+    duration?: number | null;
   }): TakeRow {
     this.stmt.insertTake.run(
       take.id,
@@ -658,6 +747,7 @@ export class Db {
       take.mime ?? null,
       take.watchUrl ?? null,
       take.lastSeenAt,
+      take.duration ?? null,
     );
     const stored = this.getTake(take.id);
     if (stored === undefined) {
@@ -766,14 +856,69 @@ export class Db {
     return this.stmt.listTakesByStatus.all(status) as TakeRow[];
   }
 
-  /** Record one pipeline event (spec §6.4's per-take event log). */
-  recordEvent(takeId: string, kind: string, detail?: string): void {
-    this.stmt.insertEvent.run(takeId, kind, detail ?? null);
+  /**
+   * Record one pipeline event (spec §6.4's per-take event log). `atIso`
+   * overrides the SQL default timestamp (deterministic digest fixtures);
+   * production callers omit it and keep the wall-clock default.
+   */
+  recordEvent(takeId: string, kind: string, detail?: string, atIso?: string): void {
+    if (atIso === undefined) {
+      this.stmt.insertEvent.run(takeId, kind, detail ?? null);
+    } else {
+      this.stmt.insertEventAt.run(takeId, kind, detail ?? null, atIso);
+    }
   }
 
   /** The take's pipeline events, oldest first. */
   eventsForTake(takeId: string): EventRow[] {
     return this.stmt.listEventsForTake.all(takeId) as EventRow[];
+  }
+
+  /** Every pipeline event at/after `sinceIso`, oldest first (the digest window). */
+  listEventsSince(sinceIso: string): EventRow[] {
+    return this.stmt.listEventsSince.all(sinceIso) as EventRow[];
+  }
+
+  /** Every pipeline event, oldest first (the nightly event-log export). */
+  listAllEvents(): EventRow[] {
+    return this.stmt.listAllEvents.all() as EventRow[];
+  }
+
+  /**
+   * Append one system-level event (Task 11, migration 8). `atIso` is
+   * always provided by the caller's clock — deterministic under fake clocks.
+   */
+  recordSystemEvent(kind: string, detail: string | null, atIso: string): void {
+    this.stmt.insertSystemEvent.run(kind, detail, atIso);
+  }
+
+  /** Every system-level event, oldest first. */
+  listSystemEvents(): SystemEventRow[] {
+    return this.stmt.listSystemEvents.all() as SystemEventRow[];
+  }
+
+  /** System-level events at/after `sinceIso`, oldest first. */
+  listSystemEventsSince(sinceIso: string): SystemEventRow[] {
+    return this.stmt.listSystemEventsSince.all(sinceIso) as SystemEventRow[];
+  }
+
+  /** A system-state value (digest/reminder/backup markers), or undefined. */
+  getSystemState(key: string): string | undefined {
+    const row = this.stmt.getSystemState.get(key) as { value: string } | undefined;
+    return row?.value;
+  }
+
+  /** Set (upsert) a system-state value. */
+  setSystemState(key: string, value: string): void {
+    this.stmt.setSystemState.run(key, value);
+  }
+
+  /**
+   * Online SQLite `.backup` to `destinationPath` (the destination
+   * directory must exist). Used by the nightly backup (Task 11).
+   */
+  async backupTo(destinationPath: string): Promise<void> {
+    await this.db.backup(destinationPath);
   }
 
   /**

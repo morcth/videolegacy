@@ -11,6 +11,15 @@ test("loadConfig returns the spec defaults for an empty env", () => {
     dataDir: "data",
     rcloneRemote: "gdrive",
     rclonePath: "",
+    smtp: {
+      host: "",
+      port: 587,
+      user: "",
+      pass: "",
+      from: "",
+      to: "",
+    },
+    telegram: { token: "", chatId: "" },
     identity: { deviceWall: true },
     limits: {
       maxBodyBytes: 15_728_640,
@@ -31,6 +40,14 @@ test("loadConfig reads every value from env", () => {
       DATA_DIR: "var",
       RCLONE_REMOTE: "archive",
       RCLONE_PATH: "/opt/rclone/rclone",
+      SMTP_HOST: "smtp.brevo.test",
+      SMTP_PORT: "2525",
+      SMTP_USER: "brevo-user",
+      SMTP_PASS: "brevo-pass",
+      SMTP_FROM: "stories@example.test",
+      SMTP_TO: "josh@example.test",
+      TELEGRAM_TOKEN: "bot-token",
+      TELEGRAM_CHAT_ID: "999",
       DEVICE_WALL: "false",
       MAX_BODY_BYTES: "1000",
       QUEUE_CAP_BYTES: "2000",
@@ -45,6 +62,15 @@ test("loadConfig reads every value from env", () => {
       dataDir: "var",
       rcloneRemote: "archive",
       rclonePath: "/opt/rclone/rclone",
+      smtp: {
+        host: "smtp.brevo.test",
+        port: 2525,
+        user: "brevo-user",
+        pass: "brevo-pass",
+        from: "stories@example.test",
+        to: "josh@example.test",
+      },
+      telegram: { token: "bot-token", chatId: "999" },
       identity: { deviceWall: false },
       limits: {
         maxBodyBytes: 1000,
@@ -63,6 +89,8 @@ test("loadConfig falls back to defaults on unparseable input", () => {
   assert.equal(loadConfig({ PORT: "-5" }).port, 8080);
   assert.equal(loadConfig({ PORT: "0" }).port, 8080);
   assert.equal(loadConfig({ TAKE_CAP_MINUTES: "12.5" }).limits.takeCapMinutes, 60);
+  assert.equal(loadConfig({ SMTP_PORT: "not-a-port" }).smtp.port, 587);
+  assert.equal(loadConfig({ SMTP_PORT: "465" }).smtp.port, 465);
   assert.equal(loadConfig({ DEVICE_WALL: "FALSE" }).identity.deviceWall, false);
   assert.equal(loadConfig({ DEVICE_WALL: "True" }).identity.deviceWall, true);
 });

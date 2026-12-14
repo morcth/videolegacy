@@ -17,6 +17,35 @@ export interface Config {
   rcloneRemote: string;
   /** Explicit rclone binary path; empty = PATH-first with dev fallback (env RCLONE_PATH). */
   rclonePath: string;
+  /**
+   * Brevo SMTP (spec §6.9/Global Constraints): host/user/pass/from/to all
+   * default empty — unconfigured mail is an honest no-op with no network
+   * call (dev/e2e/tests never send). Runbook owns the real values.
+   */
+  smtp: {
+    /** SMTP_HOST — e.g. smtp-relay.brevo.com. */
+    host: string;
+    /** SMTP_PORT — 587 (STARTTLS) by default; 465 switches to implicit TLS. */
+    port: number;
+    /** SMTP_USER. */
+    user: string;
+    /** SMTP_PASS. */
+    pass: string;
+    /** SMTP_FROM — the verified sender address. */
+    from: string;
+    /** SMTP_TO — Josh's operator inbox (arrival + digest). */
+    to: string;
+  };
+  /**
+   * Telegram bot — the delete-request channel ONLY (owner rule). Token and
+   * chat id default empty; first real caller is Task 12's delete request.
+   */
+  telegram: {
+    /** TELEGRAM_TOKEN. */
+    token: string;
+    /** TELEGRAM_CHAT_ID. */
+    chatId: string;
+  };
   identity: {
     /** The once-per-device email-code wall, default on (env DEVICE_WALL). */
     deviceWall: boolean;
@@ -76,6 +105,18 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     dataDir: strOr(env, "DATA_DIR", "data"),
     rcloneRemote: strOr(env, "RCLONE_REMOTE", "gdrive"),
     rclonePath: strOr(env, "RCLONE_PATH", ""),
+    smtp: {
+      host: strOr(env, "SMTP_HOST", ""),
+      port: intOr(env.SMTP_PORT, 587),
+      user: strOr(env, "SMTP_USER", ""),
+      pass: strOr(env, "SMTP_PASS", ""),
+      from: strOr(env, "SMTP_FROM", ""),
+      to: strOr(env, "SMTP_TO", ""),
+    },
+    telegram: {
+      token: strOr(env, "TELEGRAM_TOKEN", ""),
+      chatId: strOr(env, "TELEGRAM_CHAT_ID", ""),
+    },
     identity: {
       deviceWall: boolOr(env.DEVICE_WALL, true),
     },

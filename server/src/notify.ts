@@ -1,0 +1,639 @@
+/**
+ * Notify (Task 11, spec §6.6/§6.9, Global Constraints' Notify line):
+ * Brevo SMTP email (arrival, failure, recovery code, Monday digest and
+ * the annual archive-account sign-in reminder), the Telegram ping
+ * mechanism (delete-request channel ONLY — no Task 11 caller), and the
+ * nightly SQLite + event-log backup to `Family Stories/_system/`.
+ *
+ * Everything with side effects is injectable: `mailer` (nodemailer by
+ * default, a recorder in tests), `fetch` (Telegram ping only), `rclone`
+ * (backup), and `clock` (all date math — digest idempotence, the
+ * 350-day annual-reminder trigger, the nightly backup day key). Templates
+ * are plain strings; no templating dependency.
+ */
+import nodemailer from "nodemailer";
+import { existsSync, lstatSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Config } from "./config.js";
+import type { Db, Person, TakeRow } from "./db.js";
+import { mirrorRootFor, rclone } from "./drive.js";
+import { realClock, type Clock } from "./timers.js";
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Rolling window for the weekly digest's "this week" counts/events. */
+export const DIGEST_WINDOW_MS = 7 * DAY_MS;
+
+/**
+ * System-state keys (migration 8's `system_state` table). The digest and
+ * backup store the local day / ISO timestamp of their last successful run
+ * here so timer re-fires and restarts are idempotent.
+ */
+export const DIGEST_LAST_SENT_KEY = "digest:last-sent";
+export const ANNUAL_REMINDER_LAST_SENT_KEY = "annual-reminder:last-sent";
+export const BACKUP_LAST_DAY_KEY = "backup:last-day";
+export const RECONCILE_LAST_DAY_KEY = "mirror-reconcile:last-day";
+
+/**
+ * The annual archive-account sign-in reminder fires when its last send is
+ * strictly older than 350 days (the plan's threshold; the 15-day slack
+ * lets the weekly Monday digest land the reminder within a few days of
+ * the anniversary rather than slipping past it).
+ */
+export const ANNUAL_REMINDER_THRESHOLD_MS = 350 * DAY_MS;
+
+/**
+ * Device-registry freshness window: Task 8 records a device's `first_seen`
+ * at the page load that registers it; a take whose start falls within 24
+ * hours after a device's first_seen is flagged "new" in the arrival email.
+ */
+export const NEW_DEVICE_WINDOW_MS = DAY_MS;
+
+/** Remote directory for the nightly system backup (`Family Stories/_system/`). */
+export const BACKUP_REMOTE_DIR = "Family Stories/_system";
+
+/** Local calendar day key `YYYY-MM-DD` (local timezone, matching Monday 08:00 local). */
+export function localDayKey(ms: number): string {
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+/** The digest's Monday 08:00-local schedule semantics (catch-up allowed later that Monday). */
+export function isMondayDigestDue(now: number): boolean {
+  const d = new Date(now);
+  if (d.getDay() !== 1) return false;
+  return d.getHours() * 60 + d.getMinutes() >= 8 * 60;
+}
+
+/** Whether today's local digest has already been marked sent. */
+export function digestSentOn(db: Db, now: number): boolean {
+  const last = db.getSystemState(DIGEST_LAST_SENT_KEY);
+  if (last === undefined) return false;
+  const ms = Date.parse(last);
+  return Number.isFinite(ms) && localDayKey(ms) === localDayKey(now);
+}
+
+// ---------------------------------------------------------------------------
+// Mailer — nodemailer/Brevo SMTP, injectable transport factory for tests.
+// ---------------------------------------------------------------------------
+
+export interface MailMessage {
+  to: string;
+  subject: string;
+  text: string;
+}
+
+export interface Mailer {
+  /** False when SMTP config is absent: sends are honest no-ops (no network). */
+  readonly configured: boolean;
+  send(message: MailMessage): Promise<void>;
+}
+
+export interface SmtpTransportOptions {
+  host: string;
+  port: number;
+  secure: boolean;
+  auth?: { user: string; pass: string };
+}
+
+export interface MailTransport {
+  sendMail(message: {
+    from: string;
+    to: string;
+    subject: string;
+    text: string;
+  }): Promise<unknown>;
+}
+
+export type TransportFactory = (options: SmtpTransportOptions) => MailTransport;
+
+function defaultTransportFactory(options: SmtpTransportOptions): MailTransport {
+  const transporter = nodemailer.createTransport({
+    host: options.host,
+    port: options.port,
+    secure: options.secure,
+    ...(options.auth === undefined ? {} : { auth: options.auth }),
+  });
+  return {
+    async sendMail(message) {
+      await transporter.sendMail(message);
+    },
+  };
+}
+
+/**
+ * `createMailer(cfg): Mailer` — nodemailer over Brevo's SMTP relay. When
+ * the required env is absent (`SMTP_HOST` or `SMTP_FROM` empty) the
+ * returned mailer is `configured: false` and its `send` resolves without
+ * touching the network — dev/e2e/tests never send real mail.
+ */
+export function createMailer(cfg: Config, makeTransport: TransportFactory = defaultTransportFactory): Mailer {
+  const host = cfg.smtp.host.trim();
+  const from = cfg.smtp.from.trim();
+  if (host === "" || from === "") {
+    return {
+      configured: false,
+      async send() {
+        // intentional no-op — callers log an honest skip without body/code
+      },
+    };
+  }
+  const options: SmtpTransportOptions = {
+    host,
+    port: cfg.smtp.port,
+    secure: cfg.smtp.port === 465,
+    ...(cfg.smtp.user !== "" || cfg.smtp.pass !== ""
+      ? { auth: { user: cfg.smtp.user, pass: cfg.smtp.pass } }
+      : {}),
+  };
+  const transport = makeTransport(options);
+  return {
+    configured: true,
+    async send(message) {
+      await transport.sendMail({
+        from,
+        to: message.to,
+        subject: message.subject,
+        text: message.text,
+      });
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Telegram ping — the delete-request channel ONLY (owner rule).
+// ---------------------------------------------------------------------------
+
+export interface FetchInit {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+}
+
+export type FetchLike = (
+  url: string,
+  init?: FetchInit,
+) => Promise<{ ok: boolean; status: number }>;
+
+// ---------------------------------------------------------------------------
+// The notify service.
+// ---------------------------------------------------------------------------
+
+export interface NotifyDeps {
+  db: Db;
+  cfg: Config;
+  /** Injectable clock for all date math (digest/reminder/backup). */
+  clock?: Clock;
+  /** Injectable mailer; defaults to createMailer(cfg). */
+  mailer?: Mailer;
+  /** Injectable fetch for pingTelegram (the only fetch in this module). */
+  fetch?: FetchLike;
+  /** Injectable rclone runner for backupNightly; defaults to drive.rclone. */
+  rclone?: (args: string[]) => Promise<string>;
+  /** Root for mirror/takes/DB measurement; defaults to cfg.dataDir. */
+  dataDir?: string;
+  /** Log sink; defaults to console.log. */
+  log?: (line: string) => void;
+}
+
+/** The pipeline's Notify boundary is satisfied by this object (Tasks 9/11). */
+export interface Notify {
+  /** Pipeline adapter: derives deviceSeen from the Task 8 registry, then sendArrivalEmail. */
+  arrivalEmail(take: TakeRow, person: Person): Promise<void>;
+  /** Pipeline failure email (archiving broke; operator needs to know). */
+  failureEmail(take: TakeRow, person: Person, reason: string): Promise<void>;
+  /** Arrival email with the explicit new-device flag. */
+  sendArrivalEmail(take: TakeRow, person: Person, deviceSeen: "new" | "known"): Promise<void>;
+  /** Monday 08:00 local digest; idempotent per local day; marks itself sent. */
+  sendDigest(): Promise<void>;
+  /** Telegram bot API ping — the delete-request mechanism (no Task 11 caller). */
+  pingTelegram(text: string): Promise<void>;
+  /** Nightly SQLite .backup + event log → Family Stories/_system/; once per local day. */
+  backupNightly(): Promise<void>;
+  /** Task 8's recovery-code email (replaces the raw-code console default in wiring). */
+  sendCodeEmail(email: string, code: string): Promise<void>;
+}
+
+/** The §6.5 archive path for arrival/digest copy (stamp is UTC, as Drive's). */
+function archivePathFor(db: Db, person: Person, take: TakeRow): string {
+  const stamp = `${take.started_at.slice(0, 10)} ${take.started_at.slice(11, 13)}${take.started_at.slice(14, 16)}`;
+  const year = stamp.slice(0, 4);
+  const kind = take.kind === "voice" ? "voice" : "video";
+  const ext = kind === "voice" ? "m4a" : "mp4";
+  const collision = db.driveCollisionIndex(take);
+  const suffix = collision > 0 ? `-${collision + 1}` : "";
+  return `Family Stories/${person.name}/${year}/${stamp} — ${kind}${suffix}.${ext}`;
+}
+
+function minutesFor(ms: number | null): number {
+  if (ms === null || !Number.isFinite(ms)) return 1;
+  return Math.max(1, Math.round(ms / 60_000));
+}
+
+function plural(n: number, word: string): string {
+  return `${n} ${word}${n === 1 ? "" : "s"}`;
+}
+
+function dirBytes(root: string): number {
+  if (!existsSync(root)) return 0;
+  let total = 0;
+  const stack = [root];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (current === undefined) break;
+    let st;
+    try {
+      st = lstatSync(current);
+    } catch {
+      continue;
+    }
+    if (st.isDirectory()) {
+      let entries: string[];
+      try {
+        entries = readdirSync(current);
+      } catch {
+        continue;
+      }
+      for (const name of entries) stack.push(join(current, name));
+    } else if (st.isFile()) {
+      total += st.size;
+    }
+  }
+  return total;
+}
+
+function fileBytes(path: string): number {
+  try {
+    return lstatSync(path).size;
+  } catch {
+    return 0;
+  }
+}
+
+export function createNotify(deps: NotifyDeps): Notify {
+  const db = deps.db;
+  const cfg = deps.cfg;
+  const clock = deps.clock ?? realClock;
+  const mailer = deps.mailer ?? createMailer(cfg);
+  const fetchFn: FetchLike =
+    deps.fetch ??
+    ((url, init) => globalThis.fetch(url, init as RequestInit | undefined));
+  const runRclone = deps.rclone ?? rclone;
+  const dataDir = deps.dataDir ?? cfg.dataDir;
+  const log = deps.log ?? console.log;
+
+  /**
+   * Send through the mailer, or log an honest skip when SMTP is not
+   * configured. Returns whether a real send happened (so callers never
+   * mark digest/reminder state on an unsent message). Never logs bodies —
+   * a code email's digits never reach the log either way.
+   */
+  async function deliver(to: string, subject: string, text: string): Promise<boolean> {
+    if (!mailer.configured || to.trim() === "") {
+      log(`notify: mail not configured — skipped "${subject}"`);
+      return false;
+    }
+    await mailer.send({ to, subject, text });
+    return true;
+  }
+
+  function determineDeviceSeen(take: TakeRow, person: Person): "new" | "known" {
+    const started = Date.parse(take.started_at);
+    if (!Number.isFinite(started)) return "known";
+    for (const device of db.listDevicesForPerson(person.id)) {
+      const first = Date.parse(device.first_seen);
+      if (!Number.isFinite(first)) continue;
+      if (first <= started + 60_000 && started - first <= NEW_DEVICE_WINDOW_MS) {
+        return "new";
+      }
+    }
+    return "known";
+  }
+
+  async function sendArrivalEmail(
+    take: TakeRow,
+    person: Person,
+    deviceSeen: "new" | "known",
+  ): Promise<void> {
+    const path = archivePathFor(db, person, take);
+    const minutes = minutesFor(take.duration);
+    const kind = take.kind === "voice" ? "voice" : "video";
+    const subject = `${person.name} recorded ${plural(minutes, "minute")} — ${path}`;
+    const lines = [
+      `${person.name} just recorded a ${plural(minutes, "minute")} ${kind} story.`,
+      "",
+      `Watch it: ${take.watch_url ?? "(watch link not available yet)"}`,
+      "",
+      `Saved in Drive: ${path}`,
+    ];
+    if (deviceSeen === "new") {
+      lines.push(
+        "",
+        `New device: this take came from a device not seen before for ${person.name}.`,
+      );
+    }
+    await deliver(cfg.smtp.to, subject, lines.join("\n"));
+  }
+
+  async function failureEmail(take: TakeRow, person: Person, reason: string): Promise<void> {
+    const subject = `Family Stories: ${person.name}'s take needs attention`;
+    const text = [
+      `A take from ${person.name} needs attention.`,
+      "",
+      `Take: ${take.id}`,
+      `Status: ${take.status}`,
+      `Reason: ${reason}`,
+      `Expected path: ${archivePathFor(db, person, take)}`,
+    ].join("\n");
+    await deliver(cfg.smtp.to, subject, text);
+  }
+
+  async function sendCodeEmail(email: string, code: string): Promise<void> {
+    const subject = "Your Family Stories sign-in code";
+    const text = [
+      `Your Family Stories code is: ${code}`,
+      "",
+      "Type it on the device where you are recording. It works for 15 minutes.",
+      "If you did not ask for this, you can ignore this email.",
+    ].join("\n");
+    await deliver(email, subject, text);
+  }
+
+  function annualReminderDue(now: number): boolean {
+    const last = db.getSystemState(ANNUAL_REMINDER_LAST_SENT_KEY);
+    if (last === undefined) return true;
+    const lastMs = Date.parse(last);
+    if (!Number.isFinite(lastMs)) return true;
+    return now - lastMs > ANNUAL_REMINDER_THRESHOLD_MS;
+  }
+
+  function buildDigest(now: number): string {
+    const weekStart = now - DIGEST_WINDOW_MS;
+    const sinceIso = new Date(weekStart).toISOString();
+    const lines: string[] = [`Family Stories — weekly digest — ${localDayKey(now)}`, ""];
+
+    // Per-person section.
+    lines.push("People");
+    const people = db.listPeople();
+    if (people.length === 0) {
+      lines.push("  (no people yet)");
+    }
+    for (const person of people) {
+      const saved = db.listTakesForPerson(person.id);
+      const weekTakes = saved.filter((t) => {
+        const ms = Date.parse(t.started_at);
+        return Number.isFinite(ms) && ms >= weekStart && ms <= now;
+      });
+      const weekMinutes = Math.round(
+        weekTakes.reduce((sum, t) => sum + (t.duration ?? 0), 0) / 60_000,
+      );
+      const latest = saved.length > 0 ? saved[0] : undefined;
+      let line =
+        `  ${person.name}: ${plural(weekTakes.length, "take")} this week, ` +
+        plural(weekMinutes, "minute");
+      if (latest === undefined) {
+        line += "; no takes yet (60+ days silent)";
+      } else {
+        const lastMs = Date.parse(latest.started_at);
+        const days = Number.isFinite(lastMs)
+          ? Math.max(0, Math.floor((now - lastMs) / DAY_MS))
+          : null;
+        if (days === null) {
+          line += "; last take date unknown (60+ days silent)";
+        } else {
+          line += `; last take ${plural(days, "day")} ago`;
+          if (days >= 60) line += ` (60+ days silent)`;
+        }
+      }
+      const newDevices = db
+        .listDevicesForPerson(person.id)
+        .filter((d) => {
+          const ms = Date.parse(d.first_seen);
+          return Number.isFinite(ms) && ms >= weekStart && ms <= now;
+        });
+      if (newDevices.length > 0) {
+        const latestDevice = newDevices[newDevices.length - 1];
+        line += `; new device seen ${localDayKey(Date.parse(latestDevice.first_seen))}`;
+      }
+      lines.push(line);
+    }
+
+    // System section.
+    lines.push("", "System");
+    const inFlight = ["staged", "normalizing", "uploading"].flatMap((status) =>
+      db.listTakesByStatus(status),
+    );
+    if (inFlight.length === 0) {
+      lines.push("  Stuck staging: none");
+    } else {
+      lines.push(
+        `  Stuck staging: ${inFlight.length} — ${inFlight
+          .map((t) => `${t.id} [${t.status}]`)
+          .join(", ")}`,
+      );
+    }
+    // Delete requests do not exist yet (Task 12 adds the table + Telegram
+    // caller); the digest renders the honest empty state today.
+    lines.push("  Open delete requests: none");
+
+    const systemEvents = db.listSystemEventsSince(sinceIso);
+    const codeSent = systemEvents.filter((e) => e.kind === "code-sent").length;
+    const codeCompleted = systemEvents.filter((e) => e.kind === "code-completed").length;
+    lines.push(`  Recovery codes: sent ${codeSent}, completed ${codeCompleted}`);
+
+    // Mirror size + drift events from Task 10's weekly reconcile.
+    const mirrorRoot = mirrorRootFor(dataDir);
+    const mirrorBytes = dirBytes(mirrorRoot);
+    const events = db.listEventsSince(sinceIso);
+    const mirrorEvents = events.filter((e) => e.kind.startsWith("mirror-"));
+    const countMirror = (kind: string) => mirrorEvents.filter((e) => e.kind === kind).length;
+    lines.push(`  Mirror size: ${mirrorBytes} bytes`);
+    lines.push(
+      `  Mirror drift this week: missing-local=${countMirror("mirror-missing-local")}, ` +
+        `missing-remote=${countMirror("mirror-missing-remote")}, ` +
+        `drift=${countMirror("mirror-drift")}, ` +
+        `check-failed=${countMirror("mirror-check-failed")}, ` +
+        `unprobeable=${countMirror("mirror-unprobeable")}`,
+    );
+    for (const event of mirrorEvents) {
+      lines.push(
+        `    ${event.kind} ${event.take_id}${event.detail === null ? "" : `: ${event.detail}`}`,
+      );
+    }
+
+    // Storage used: local data footprint (takes staging + mirror + DB).
+    const takesBytes = dirBytes(join(dataDir, "takes"));
+    const dbBytes = fileBytes(cfg.dbPath);
+    const storageUsed = takesBytes + mirrorBytes + dbBytes;
+    lines.push(
+      `  Storage used: ${storageUsed} bytes local ` +
+        `(takes ${takesBytes}, mirror ${mirrorBytes}, database ${dbBytes})`,
+    );
+
+    // Incidents: pipeline/retry events + system events (excluding codes).
+    lines.push("  Incidents this week:");
+    const incidentCounts = new Map<string, number>();
+    for (const event of events) {
+      if (event.kind.startsWith("mirror-")) continue;
+      incidentCounts.set(event.kind, (incidentCounts.get(event.kind) ?? 0) + 1);
+    }
+    if (incidentCounts.size === 0) {
+      lines.push("    (none)");
+    } else {
+      for (const [kind, count] of incidentCounts) {
+        lines.push(`    ${kind}: ${count}`);
+      }
+    }
+    const systemIncidents = systemEvents.filter(
+      (e) => e.kind !== "code-sent" && e.kind !== "code-completed",
+    );
+    const tunnelIncidents = systemIncidents.filter((e) => e.kind.startsWith("tunnel"));
+    const otherSystemIncidents = systemIncidents.filter((e) => !e.kind.startsWith("tunnel"));
+    const systemIncidentCounts = new Map<string, number>();
+    for (const event of otherSystemIncidents) {
+      systemIncidentCounts.set(event.kind, (systemIncidentCounts.get(event.kind) ?? 0) + 1);
+    }
+    for (const [kind, count] of systemIncidentCounts) {
+      lines.push(`    system ${kind}: ${count}`);
+    }
+    if (tunnelIncidents.length === 0) {
+      lines.push("    tunnel: none recorded");
+    } else {
+      lines.push(`    tunnel: ${tunnelIncidents.length} recorded`);
+    }
+
+    if (annualReminderDue(now)) {
+      lines.push(
+        "",
+        "Archive-account sign-in reminder: sign into the archive account and use Drive for a few minutes this week.",
+      );
+    }
+    return lines.join("\n");
+  }
+
+  async function sendDigest(): Promise<void> {
+    const now = clock.now();
+    if (digestSentOn(db, now)) {
+      log("notify: digest already sent today — skipped");
+      return;
+    }
+    const text = buildDigest(now);
+    const subject = `Family Stories — weekly digest — ${localDayKey(now)}`;
+    const sent = await deliver(cfg.smtp.to, subject, text);
+    if (!sent) return;
+    const nowIso = new Date(now).toISOString();
+    const reminderIncluded = annualReminderDue(now);
+    db.setSystemState(DIGEST_LAST_SENT_KEY, nowIso);
+    if (reminderIncluded) {
+      db.setSystemState(ANNUAL_REMINDER_LAST_SENT_KEY, nowIso);
+    }
+  }
+
+  async function pingTelegram(text: string): Promise<void> {
+    const token = cfg.telegram.token.trim();
+    const chatId = cfg.telegram.chatId.trim();
+    if (token === "" || chatId === "") {
+      throw new Error("telegram not configured — set TELEGRAM_TOKEN and TELEGRAM_CHAT_ID");
+    }
+    const url = `https://api.telegram.org/bot${token}/sendMessage`;
+    const res = await fetchFn(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, text }),
+    });
+    if (!res.ok) {
+      throw new Error(`telegram sendMessage failed (${res.status})`);
+    }
+  }
+
+  async function backupNightly(): Promise<void> {
+    const now = clock.now();
+    const day = localDayKey(now);
+    if (db.getSystemState(BACKUP_LAST_DAY_KEY) === day) {
+      log(`notify: nightly backup already done for ${day} — skipped`);
+      return;
+    }
+    const tmp = mkdtempSync(join(tmpdir(), "videolegacy-backup-"));
+    try {
+      const dbName = `videolegacy-${day}.db`;
+      const logName = `videolegacy-${day}-events.jsonl`;
+      const dbSnapshot = join(tmp, dbName);
+      const eventLog = join(tmp, logName);
+      await db.backupTo(dbSnapshot);
+      const lines: string[] = [];
+      for (const event of db.listAllEvents()) {
+        lines.push(
+          JSON.stringify({
+            source: "take",
+            id: event.id,
+            takeId: event.take_id,
+            kind: event.kind,
+            detail: event.detail,
+            at: event.at,
+          }),
+        );
+      }
+      for (const event of db.listSystemEvents()) {
+        lines.push(
+          JSON.stringify({
+            source: "system",
+            id: event.id,
+            kind: event.kind,
+            detail: event.detail,
+            at: event.at,
+          }),
+        );
+      }
+      writeFileSync(eventLog, lines.length === 0 ? "" : `${lines.join("\n")}\n`);
+      const prefix = cfg.rcloneRemote.endsWith(":") ? cfg.rcloneRemote : `${cfg.rcloneRemote}:`;
+      const destRoot = `${prefix}${BACKUP_REMOTE_DIR}`;
+      await runRclone([
+        "copyto",
+        dbSnapshot,
+        `${destRoot}/${dbName}`,
+        "--transfers",
+        "1",
+        "--drive-chunk-size",
+        "8M",
+      ]);
+      await runRclone([
+        "copyto",
+        eventLog,
+        `${destRoot}/${logName}`,
+        "--transfers",
+        "1",
+        "--drive-chunk-size",
+        "8M",
+      ]);
+      db.setSystemState(BACKUP_LAST_DAY_KEY, day);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+
+  return {
+    async arrivalEmail(take, person) {
+      await sendArrivalEmail(take, person, determineDeviceSeen(take, person));
+    },
+    failureEmail,
+    sendArrivalEmail,
+    sendDigest,
+    pingTelegram,
+    backupNightly,
+    sendCodeEmail,
+  };
+}
+
+/**
+ * The nightly backup schedule's local-time window: from 02:00 local
+ * onwards (a boot after 02:00 catches up the day's backup; backupNightly
+ * itself is idempotent per local day).
+ */
+export function isNightlyBackupWindow(now: number): boolean {
+  const d = new Date(now);
+  return d.getHours() * 60 + d.getMinutes() >= 2 * 60;
+}

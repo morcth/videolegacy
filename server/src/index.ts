@@ -4,8 +4,18 @@ import type { Server } from "node:http";
 import { loadConfig } from "./config.js";
 import { openDb } from "./db.js";
 import { createHttpServer } from "./http.js";
-import { checkRclone, createDrive } from "./drive.js";
+import { checkRclone, createDrive, mirrorRootFor, reconcileMirror } from "./drive.js";
+import { createIdentity } from "./identity.js";
+import {
+  RECONCILE_LAST_DAY_KEY,
+  createNotify,
+  digestSentOn,
+  isMondayDigestDue,
+  isNightlyBackupWindow,
+  localDayKey,
+} from "./notify.js";
 import { createPipeline, createPipelineWorker } from "./pipeline.js";
+import { realClock } from "./timers.js";
 
 const cfg = loadConfig(process.env);
 
@@ -16,17 +26,38 @@ mkdirSync(cfg.dataDir, { recursive: true });
 const db = openDb(cfg.dbPath, cfg.baseUrl);
 
 // The real Drive wiring (Task 10): rclone copy/verify/link + the local
-// mirror under <dataDir>/mirror. Notify stays the logging default until
-// Task 11. A missing rclone binary at boot is a plain-language event (the
-// server still starts; uploads fail honestly and the retry queue holds them).
+// mirror under <dataDir>/mirror. Notify (Task 11) is the real Brevo mailer
+// (an unconfigured SMTP config is an honest no-op, so dev/e2e never send)
+// + the weekly digest/backup mechanisms. A missing rclone binary at boot is
+// a plain-language event (the server still starts; uploads fail honestly
+// and the retry queue holds them) and is recorded as a system incident the
+// digest surfaces.
 const rcloneStatus = checkRclone(cfg.rclonePath);
 if (!rcloneStatus.available) {
   console.error(`videolegacy: ${rcloneStatus.message}`);
+  try {
+    db.recordSystemEvent(
+      "rclone-missing",
+      rcloneStatus.message ?? null,
+      new Date(realClock.now()).toISOString(),
+    );
+  } catch (err) {
+    console.error(`videolegacy: could not record rclone-missing event: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
+const notify = createNotify({ db, cfg });
+// Task 11's Task-8 sender swap: recovery codes go through the real mailer,
+// never the raw-code console-logging default (which remains test-only).
+const identity = createIdentity({
+  db,
+  cfg,
+  sendCodeEmail: (email, code) => notify.sendCodeEmail(email, code),
+});
 const pipeline = createPipeline({
   db,
   dataDir: cfg.dataDir,
   drive: createDrive(cfg),
+  notify,
 });
 const worker = createPipelineWorker({ pipeline, db, intervalMs: 5_000 });
 
@@ -34,6 +65,7 @@ const { publicServer, adminServer, ingest } = createHttpServer({
   db,
   cfg,
   dataDir: cfg.dataDir,
+  identity,
   // finish → enqueue (the plan's immediate trigger): the take flips to
   // finalizing and processing starts now, not at the next poll. Task 4's
   // carry-forward — a throwing or rejecting processTake must never
@@ -83,6 +115,92 @@ try {
       console.error(`backstop sweep failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }, 60_000);
+
+  // Task 11 schedules — registered only after both binds succeed (Task 4's
+  // discipline: a failed boot leaves no timer holding the loop), each
+  // unref'd and fully contained so a failing mail/rclone call never takes
+  // the process down:
+  //  - weekly: Monday 08:00 local onwards (catch-up later that Monday),
+  //    once per local day: weekly mirror reconcile FIRST (its events feed
+  //    the digest), then the Monday digest (which marks itself sent in
+  //    system_state, so timer re-fires and restarts that day are no-ops);
+  //  - nightly: from 02:00 local onwards, once per local day: the SQLite
+  //    .backup + event log to Family Stories/_system/ (backupNightly is
+  //    itself idempotent per local day).
+  // Boot behavior: both schedulers run one immediate tick after the binds
+  // (a restart mid-Monday catches up the digest; a restart after 02:00
+  // catches up the backup); their day markers suppress repeats.
+  let weeklyRunning = false;
+  const runWeekly = async (): Promise<void> => {
+    try {
+      const now = realClock.now();
+      if (!isMondayDigestDue(now) || digestSentOn(db, now)) {
+        return;
+      }
+      const day = localDayKey(now);
+      // Reconcile once per local day, BEFORE the digest so its mirror-*
+      // events feed it: a digest mail failure retries the mail next minute
+      // without duplicating the reconcile events; a reconcile failure is an
+      // incident the digest right after it surfaces.
+      if (db.getSystemState(RECONCILE_LAST_DAY_KEY) !== day) {
+        try {
+          await reconcileMirror({
+            db,
+            dataDir: cfg.dataDir,
+            mirrorRoot: mirrorRootFor(cfg.dataDir),
+            remoteRoot: `${cfg.rcloneRemote}:`,
+            rclonePath: cfg.rclonePath,
+          });
+          db.setSystemState(RECONCILE_LAST_DAY_KEY, day);
+        } catch (err) {
+          console.error(`weekly reconcile failed: ${err instanceof Error ? err.message : String(err)}`);
+          try {
+            db.recordSystemEvent(
+              "reconcile-failed",
+              err instanceof Error ? err.message : String(err),
+              new Date(realClock.now()).toISOString(),
+            );
+          } catch {
+            // containment: the digest still goes out below
+          }
+        }
+      }
+      await notify.sendDigest();
+    } catch (err) {
+      console.error(`weekly digest tick failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+  const weeklyTick = (): void => {
+    if (weeklyRunning) return;
+    weeklyRunning = true;
+    void runWeekly().finally(() => {
+      weeklyRunning = false;
+    });
+  };
+
+  let backupRunning = false;
+  const backupTick = (): void => {
+    if (backupRunning) return;
+    if (!isNightlyBackupWindow(realClock.now())) return;
+    backupRunning = true;
+    void notify
+      .backupNightly()
+      .catch((err) => {
+        console.error(`nightly backup failed: ${err instanceof Error ? err.message : String(err)}`);
+      })
+      .finally(() => {
+        backupRunning = false;
+      });
+  };
+
+  weeklyTick();
+  backupTick();
+  const schedulesTimer = setInterval(() => {
+    weeklyTick();
+    backupTick();
+  }, 60_000);
+  schedulesTimer.unref();
+
   console.log(
     `videolegacy up — public http://localhost:${cfg.port}, admin on ${cfg.adminPort}, db ${cfg.dbPath}`,
   );

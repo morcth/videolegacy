@@ -86,6 +86,18 @@ export default async function globalSetup() {
       // Explicitly use the resolved binary (the dev-host fallback path is
       // not on PATH); empty for a PATH-installed production image.
       RCLONE_PATH: rclone === "rclone" ? "" : rclone,
+      // Task 11: empty SMTP/Telegram config — the e2e server constructs the
+      // real notify wiring, and unconfigured mail is an honest no-op (no
+      // real sends, no network, no slowdown). Real credentials are a Task 13
+      // runbook step.
+      SMTP_HOST: "",
+      SMTP_PORT: "",
+      SMTP_USER: "",
+      SMTP_PASS: "",
+      SMTP_FROM: "",
+      SMTP_TO: "",
+      TELEGRAM_TOKEN: "",
+      TELEGRAM_CHAT_ID: "",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
