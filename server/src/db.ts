@@ -19,10 +19,24 @@ interface PersonRow {
 }
 
 /**
- * `openDb(path, baseUrl?)` opens (creating if needed) the SQLite store and
- * brings its schema up to date. `baseUrl` is the public origin used to
- * build the /r/ link returned by `issueToken` (env BASE_URL at the call
- * site; the server passes `config.baseUrl`).
+ * `openDb(path, baseUrl?, linkStoreKey?)` opens (creating if needed) the
+ * SQLite store and brings its schema up to date.
+ *
+ * - `baseUrl` is the public origin used to build the /r/ link returned by
+ *   `issueToken` (env BASE_URL at the call site; the server passes
+ *   `config.baseUrl`).
+ * - `linkStoreKey` is the security key material (production passes the
+ *   ADMIN_TOKEN) for the encrypted-at-rest copy of the current token that
+ *   powers the admin's zero-friction re-send-link. Empty/absent: tokens
+ *   are stored hashed-only (no ciphertext is written), so the current
+ *   link is NOT recoverable later — admin resend-link answers an honest
+ *   409 and the operator must reissue. Non-empty: `issueToken` writes an
+ *   AES-256-GCM ciphertext (random IV, AAD, auth tag; key derived by
+ *   sha256 with domain separation) beside the sha256 hash, so a DB-file
+ *   leak alone still leaks no links (the raw token/tail never appear in
+ *   the file), while `getCurrentLink` can decrypt the active row without
+ *   rotating it. Changing the key later makes previously stored links
+ *   undecryptable (re-send 409; reissue still works).
  */
 export function openDb(
   path: string,
@@ -357,11 +371,6 @@ export interface DeleteRequestRow {
   handled_at: string | null;
 }
 
-export interface TunableRow {
-  key: string;
-  value: string;
-}
-
 /**
  * One system-level event (Task 11, migration 8): the non-take-scoped part
  * of the operator log — recovery `code-sent` / `code-completed`, boot or
@@ -436,10 +445,19 @@ interface Statements {
   listOpenDeleteRequests: Database.Statement;
   markDeleteRequestHandled: Database.Statement;
   listAllTakes: Database.Statement;
-  listRecoveryCodes: Database.Statement;
+  setPersonRevoked: Database.Statement;
   getTunable: Database.Statement;
   setTunable: Database.Statement;
-  listTunables: Database.Statement;
+}
+
+/** SQLite unique-constraint violation from better-sqlite3. */
+function isUniqueConstraintError(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    (err as { code?: unknown }).code === "SQLITE_CONSTRAINT_UNIQUE"
+  );
 }
 
 function toPerson(row: PersonRow): Person {
@@ -701,14 +719,11 @@ export class Db {
         FROM takes
         ORDER BY started_at DESC, id DESC
       `),
-      listRecoveryCodes: this.db.prepare(
-        "SELECT person_id, hash, expires_at, attempts, locked_until FROM recovery_codes ORDER BY person_id",
-      ),
+      setPersonRevoked: this.db.prepare("UPDATE people SET revoked = ? WHERE id = ?"),
       getTunable: this.db.prepare("SELECT value FROM tunables WHERE key = ?"),
       setTunable: this.db.prepare(
         "INSERT INTO tunables (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
       ),
-      listTunables: this.db.prepare("SELECT key, value FROM tunables ORDER BY key"),
     };
   }
 
@@ -1344,9 +1359,12 @@ export class Db {
     this.stmt.deleteRecoveryCode.run(personId);
   }
 
-  /** Every outstanding recovery-code row, ordered by person (admin view). */
-  listRecoveryCodes(): RecoveryRow[] {
-    return this.stmt.listRecoveryCodes.all() as RecoveryRow[];
+  /** Set or clear the person-level revoked flag (admin revoke/reissue). */
+  setPersonRevoked(personId: number, revoked: boolean): void {
+    const info = this.stmt.setPersonRevoked.run(revoked ? 1 : 0, personId);
+    if (info.changes === 0) {
+      throw new Error(`setPersonRevoked: no person ${personId}`);
+    }
   }
 
   /** Every take with its current status, newest first (the admin table). */
@@ -1374,8 +1392,21 @@ export class Db {
       if (existing !== undefined) {
         return { id: existing.id, created: false };
       }
-      const info = this.stmt.insertDeleteRequest.run(personId, takeId, requestedAtIso);
-      return { id: Number(info.lastInsertRowid), created: true };
+      try {
+        const info = this.stmt.insertDeleteRequest.run(personId, takeId, requestedAtIso);
+        return { id: Number(info.lastInsertRowid), created: true };
+      } catch (err) {
+        // Another writer (or a stale check under a future async refactor)
+        // can commit an open row between the SELECT and the INSERT; the
+        // partial unique index turns that race into SQLITE_CONSTRAINT_UNIQUE.
+        // Translate it to the same idempotent path instead of a 500.
+        if (!isUniqueConstraintError(err)) throw err;
+        const raced = this.stmt.getOpenDeleteRequestByTake.get(takeId) as
+          | DeleteRequestRow
+          | undefined;
+        if (raced === undefined) throw err;
+        return { id: raced.id, created: false };
+      }
     })();
   }
 
@@ -1409,11 +1440,6 @@ export class Db {
   /** Persist (upsert) a runtime tunable override. */
   setTunable(key: string, value: string): void {
     this.stmt.setTunable.run(key, value);
-  }
-
-  /** Every persisted runtime tunable row, ordered by key. */
-  listTunables(): TunableRow[] {
-    return this.stmt.listTunables.all() as TunableRow[];
   }
 
   /** Idempotent: safe to call from signal handlers and test teardown. */

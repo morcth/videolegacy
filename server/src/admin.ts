@@ -49,9 +49,6 @@ export interface AdminPerson {
   deviceCount: number;
 }
 
-/** The only runtime tunables wired live today. Extend with real readers. */
-export const RUNTIME_TUNABLES = [DEVICE_WALL_TUNABLE] as const;
-
 export function effectiveTunables(db: Db, cfg: Config): { "identity.device_wall": boolean } {
   const stored = db.getTunable(DEVICE_WALL_TUNABLE);
   const deviceWall =
@@ -86,8 +83,8 @@ export function createAdminServer(deps: AdminDeps): Server {
         jsonReply(res, 400, { error: "a person needs a name" });
         return;
       }
-      if (emailRaw.length > 254) {
-        jsonReply(res, 400, { error: "that email address is too long" });
+      if (emailRaw !== "" && !isPlausibleEmail(emailRaw)) {
+        jsonReply(res, 400, { error: "a valid email address is required" });
         return;
       }
       const person = db.createPerson(name, emailRaw === "" ? undefined : emailRaw);
@@ -101,6 +98,7 @@ export function createAdminServer(deps: AdminDeps): Server {
         return;
       }
       db.revokeToken(person.id);
+      db.setPersonRevoked(person.id, true);
       db.clearDevices(person.id);
       jsonReply(res, 200, { ok: true });
     })
@@ -111,6 +109,9 @@ export function createAdminServer(deps: AdminDeps): Server {
         return;
       }
       // Task 8's watch-item: rotation = fresh tail + device-registry reset.
+      // Reissue also clears the person-level revoked flag (admin re-issue
+      // brings a revoked person back).
+      db.setPersonRevoked(person.id, false);
       const { url } = db.issueToken(person.id);
       db.clearDevices(person.id);
       jsonReply(res, 200, { url });
@@ -148,7 +149,7 @@ export function createAdminServer(deps: AdminDeps): Server {
       const body = await readJsonBody(req, res);
       if (body === undefined) return;
       const email = isRecord(body) && typeof body.email === "string" ? body.email.trim() : "";
-      if (email === "" || email.length > 254) {
+      if (!isPlausibleEmail(email)) {
         jsonReply(res, 400, { error: "a valid email address is required" });
         return;
       }
@@ -385,6 +386,24 @@ async function readJsonBodyResult(
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Pragmatic email-shape check matching the copy's claim ("a valid email
+ * address is required"): total ≤254 chars, no whitespace, exactly one `@`,
+ * non-empty local part, non-empty domain containing a dot and not
+ * starting/ending with one or containing `..`. Deliberately not an RFC
+ * gauntlet — the app only needs an address that can receive codes/mail.
+ */
+function isPlausibleEmail(email: string): boolean {
+  if (email === "" || email.length > 254 || /\s/.test(email)) return false;
+  const parts = email.split("@");
+  if (parts.length !== 2) return false;
+  const [local, domain] = parts;
+  if (local === "" || domain === "") return false;
+  if (!domain.includes(".")) return false;
+  if (domain.startsWith(".") || domain.endsWith(".") || domain.includes("..")) return false;
+  return true;
 }
 
 export interface RecoveryAttemptView {

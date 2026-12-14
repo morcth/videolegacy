@@ -63,6 +63,8 @@ interface Fixture {
 interface StartOpts {
   adminToken?: string;
   linkKey?: string;
+  /** When set, the seeded link is issued under this key, then the db is reopened with `linkKey`. */
+  issueLinkKey?: string;
   notify?: FakeNotify;
   cfg?: Partial<Config>;
 }
@@ -76,14 +78,27 @@ async function withFixture(
   const dbPath = join(dir, "test.db");
   // Optional third argument is the link-store key introduced by Task 12;
   // cast lets the RED run compile before the production signature grows.
-  const db = (openDb as (...args: unknown[]) => Db)(
+  let db = (openDb as (...args: unknown[]) => Db)(
     dbPath,
     BASE_URL,
-    ...(opts.linkKey === undefined ? [] : [opts.linkKey]),
+    ...(opts.issueLinkKey !== undefined
+      ? [opts.issueLinkKey]
+      : opts.linkKey === undefined
+        ? []
+        : [opts.linkKey]),
   );
-  const person = db.createPerson("Mom", "mom@example.com");
-  const { url } = db.issueToken(person.id);
-  const token = url.slice(url.lastIndexOf("/") + 1);
+  let person = db.createPerson("Mom", "mom@example.com");
+  const issued = db.issueToken(person.id);
+  if (opts.issueLinkKey !== undefined) {
+    db.close();
+    db = (openDb as (...args: unknown[]) => Db)(
+      dbPath,
+      BASE_URL,
+      ...(opts.linkKey === undefined ? [] : [opts.linkKey]),
+    );
+    person = db.getPerson(person.id) ?? person;
+  }
+  const token = issued.url.slice(issued.url.lastIndexOf("/") + 1);
   const cfg: Config = {
     ...loadConfig({ ADMIN_TOKEN: opts.adminToken ?? ADMIN_TOKEN }),
     dbPath,
@@ -297,6 +312,89 @@ test("delete request: a finalized take still records; a second tap is idempotent
   });
 });
 
+test("recordDeleteRequest translates a unique-constraint race into the idempotent created:false path", async () => {
+  await withFixture(async (f) => {
+    seedTake(f.dir, { id: "takeRace00000001", personId: f.person.id, status: "saved" });
+    const first = f.db.recordDeleteRequest(
+      "takeRace00000001",
+      f.person.id,
+      "2026-12-13T00:00:00.000Z",
+    );
+    assert.equal(first.created, true);
+
+    // Simulate the check-then-insert race the partial unique index exists to
+    // guard: the SELECT misses the row another writer committed, so the
+    // INSERT hits idx_delete_requests_one_open. The catch must re-read and
+    // return the existing row with created:false instead of throwing/500ing.
+    const holder = f.db as unknown as {
+      stmt: { getOpenDeleteRequestByTake: { get: (...args: unknown[]) => unknown } };
+    };
+    const statement = holder.stmt.getOpenDeleteRequestByTake;
+    const originalGet = statement.get.bind(statement);
+    let calls = 0;
+    statement.get = (...args: unknown[]) => {
+      calls += 1;
+      if (calls === 1) {
+        return undefined;
+      }
+      return originalGet(...args);
+    };
+    try {
+      const second = f.db.recordDeleteRequest(
+        "takeRace00000001",
+        f.person.id,
+        "2026-12-13T00:01:00.000Z",
+      );
+      assert.deepEqual(second, { id: first.id, created: false });
+    } finally {
+      statement.get = originalGet;
+    }
+    const rows = rawRows<{ id: number }>(
+      f.dbPath,
+      "SELECT id FROM delete_requests WHERE take_id = ?",
+      "takeRace00000001",
+    );
+    assert.equal(rows.length, 1);
+  });
+});
+
+test("delete request: a handled request is reopened by a later tap (new open row, new ping)", async () => {
+  await withFixture(async (f) => {
+    seedTake(f.dir, { id: "takeReopen000001", personId: f.person.id, status: "saved" });
+    const first = await call(
+      `${f.publicUrl}/api/takes/takeReopen000001/delete-request`,
+      { method: "POST" },
+    );
+    assert.equal(first.status, 200);
+    const requests = (await call(`${f.adminUrl}/api/delete-requests`, { token: ADMIN_TOKEN })).json() as {
+      requests: Array<{ id: number; status: string }>;
+    };
+    const handled = await call(
+      `${f.adminUrl}/api/delete-requests/${requests.requests[0].id}/handled`,
+      { method: "POST", token: ADMIN_TOKEN },
+    );
+    assert.equal(handled.status, 200);
+
+    const second = await call(
+      `${f.publicUrl}/api/takes/takeReopen000001/delete-request`,
+      { method: "POST" },
+    );
+    assert.equal(second.status, 200);
+    assert.equal(second.body, DELETE_REQUEST_COPY);
+    const rows = rawRows<{ status: string }>(
+      f.dbPath,
+      "SELECT status FROM delete_requests WHERE take_id = ? ORDER BY id",
+      "takeReopen000001",
+    );
+    assert.deepEqual(
+      rows.map((r) => r.status),
+      ["handled", "open"],
+      "handled no longer satisfies WHERE status = 'open', so the later tap opens a fresh row",
+    );
+    assert.equal(f.notify.pings.length, 2, "a fresh request pings again");
+  });
+});
+
 test("delete request: a Telegram failure still records the row and answers with the confirmation copy", async () => {
   await withFixture(async (f) => {
     f.notify.failPing = true;
@@ -457,34 +555,108 @@ test("admin record email updates the person row", async () => {
   });
 });
 
-test("admin revoke/reissue rotate the token AND clear the device registry", async () => {
+test("admin email validation accepts pragmatic shapes and rejects malformed ones without writing", async () => {
   await withFixture(async (f) => {
-    f.db.rememberDevice(f.person.id, "device-hash-1", "2026-12-13T00:00:00.000Z");
-    f.db.rememberDevice(f.person.id, "device-hash-2", "2026-12-13T00:00:00.000Z");
-    assert.equal(f.db.countDevices(f.person.id), 2);
-
-    const revoked = await call(`${f.adminUrl}/api/people/${f.person.id}/revoke`, {
+    for (const good of ["mom@example.com", "a.b+tag@sub.example.co.uk"]) {
+      const res = await call(`${f.adminUrl}/api/people/${f.person.id}/email`, {
+        method: "PUT",
+        token: ADMIN_TOKEN,
+        body: { email: good },
+      });
+      assert.equal(res.status, 200, `expected ${good} to be accepted`);
+      assert.equal(f.db.getPerson(f.person.id)?.email, good);
+    }
+    const before = f.db.getPerson(f.person.id)?.email;
+    for (const bad of [
+      "",
+      "nope",
+      "@example.com",
+      "mom@",
+      "mom@example",
+      "a@b@c.com",
+      "mom @example.com",
+      "mom@.example.com",
+    ]) {
+      const res = await call(`${f.adminUrl}/api/people/${f.person.id}/email`, {
+        method: "PUT",
+        token: ADMIN_TOKEN,
+        body: { email: bad },
+      });
+      assert.equal(res.status, 400, `expected ${JSON.stringify(bad)} to be rejected`);
+      assert.match(
+        (res.json() as { error: string }).error,
+        /valid email address is required/,
+      );
+      assert.equal(f.db.getPerson(f.person.id)?.email, before, "rejected input must not write");
+    }
+    const addBad = await call(`${f.adminUrl}/api/people`, {
       method: "POST",
       token: ADMIN_TOKEN,
+      body: { name: "Bad Email", email: "nope" },
     });
-    assert.equal(revoked.status, 200);
-    assert.equal(f.db.lookupToken(f.token), null, "the revoked link is dead");
-    assert.equal(f.db.countDevices(f.person.id), 0, "revoke resets the device registry");
-
-    f.db.rememberDevice(f.person.id, "device-hash-3", "2026-12-13T00:00:00.000Z");
-    const reissued = await call(`${f.adminUrl}/api/people/${f.person.id}/reissue`, {
-      method: "POST",
-      token: ADMIN_TOKEN,
-    });
-    assert.equal(reissued.status, 200);
-    const url = (reissued.json() as { url: string }).url;
-    assert.ok(url.startsWith(`${BASE_URL}/r/`));
-    assert.notEqual(url.slice(url.lastIndexOf("/") + 1), f.token);
-    assert.equal(f.db.countDevices(f.person.id), 0, "reissue rotation resets the device registry");
-    const newToken = url.slice(url.lastIndexOf("/") + 1);
-    assert.ok(f.db.lookupToken(newToken) !== null && "person" in (f.db.lookupToken(newToken) ?? {}));
-    assert.equal(f.db.lookupToken(f.token), null);
+    assert.equal(addBad.status, 400);
   });
+});
+
+test("admin revoke/reissue rotate the token, clear devices, and set/clear the revoked-person state", async () => {
+  await withFixture(
+    async (f) => {
+      f.db.rememberDevice(f.person.id, "device-hash-1", "2026-12-13T00:00:00.000Z");
+      f.db.rememberDevice(f.person.id, "device-hash-2", "2026-12-13T00:00:00.000Z");
+      assert.equal(f.db.countDevices(f.person.id), 2);
+
+      const revoked = await call(`${f.adminUrl}/api/people/${f.person.id}/revoke`, {
+        method: "POST",
+        token: ADMIN_TOKEN,
+      });
+      assert.equal(revoked.status, 200);
+      assert.equal(f.db.lookupToken(f.token), null, "the revoked link is dead");
+      assert.equal(f.db.countDevices(f.person.id), 0, "revoke resets the device registry");
+      assert.equal(f.db.getPerson(f.person.id)?.revoked, true, "revoke sets people.revoked");
+      const peopleAfterRevoke = (await call(`${f.adminUrl}/api/people`, { token: ADMIN_TOKEN }))
+        .json() as { people: Array<{ id: number; revoked: boolean }> };
+      assert.equal(
+        peopleAfterRevoke.people.find((p) => p.id === f.person.id)?.revoked,
+        true,
+        "the admin people list shows the person as revoked",
+      );
+      const resendRevoked = await call(
+        `${f.adminUrl}/api/people/${f.person.id}/resend-link`,
+        { method: "POST", token: ADMIN_TOKEN },
+      );
+      assert.equal(resendRevoked.status, 409);
+      assert.match((resendRevoked.json() as { error: string }).error, /revoked/i);
+
+      f.db.rememberDevice(f.person.id, "device-hash-3", "2026-12-13T00:00:00.000Z");
+      const reissued = await call(`${f.adminUrl}/api/people/${f.person.id}/reissue`, {
+        method: "POST",
+        token: ADMIN_TOKEN,
+      });
+      assert.equal(reissued.status, 200);
+      const url = (reissued.json() as { url: string }).url;
+      assert.ok(url.startsWith(`${BASE_URL}/r/`));
+      assert.notEqual(url.slice(url.lastIndexOf("/") + 1), f.token);
+      assert.equal(f.db.countDevices(f.person.id), 0, "reissue rotation resets the device registry");
+      const newToken = url.slice(url.lastIndexOf("/") + 1);
+      const resolved = f.db.lookupToken(newToken);
+      assert.ok(resolved !== null && "person" in resolved && resolved.person.id === f.person.id);
+      assert.equal(f.db.lookupToken(f.token), null);
+      assert.equal(f.db.getPerson(f.person.id)?.revoked, false, "reissue clears people.revoked");
+      const peopleAfterReissue = (await call(`${f.adminUrl}/api/people`, { token: ADMIN_TOKEN }))
+        .json() as { people: Array<{ id: number; revoked: boolean }> };
+      assert.equal(
+        peopleAfterReissue.people.find((p) => p.id === f.person.id)?.revoked,
+        false,
+      );
+      const resendAfterReissue = await call(
+        `${f.adminUrl}/api/people/${f.person.id}/resend-link`,
+        { method: "POST", token: ADMIN_TOKEN },
+      );
+      assert.equal(resendAfterReissue.status, 200);
+      assert.equal((resendAfterReissue.json() as { url: string }).url, url);
+    },
+    { linkKey: ADMIN_TOKEN },
+  );
 });
 
 test("admin re-send link returns the CURRENT token without rotating or clearing devices, and the raw token is not in the db file", async () => {
@@ -545,6 +717,28 @@ test("admin re-send link honestly refuses when the stored link cannot be recover
       assert.equal(res.status, 409, "no active token → nothing to re-send");
     },
     { linkKey: ADMIN_TOKEN },
+  );
+});
+
+test("admin re-send link with a changed ADMIN_TOKEN (GCM tag failure) → 409 without rotating or clearing devices", async () => {
+  await withFixture(
+    async (f) => {
+      f.db.rememberDevice(f.person.id, "remembered-hash", "2026-12-13T00:00:00.000Z");
+      const res = await call(`${f.adminUrl}/api/people/${f.person.id}/resend-link`, {
+        method: "POST",
+        token: "new-admin-token",
+      });
+      assert.equal(res.status, 409);
+      assert.match((res.json() as { error: string }).error, /can't be recovered/i);
+      const still = f.db.lookupToken(f.token);
+      assert.ok(still !== null && "person" in still && still.person.id === f.person.id);
+      assert.equal(f.db.countDevices(f.person.id), 1, "failed decrypt must not clear remembered devices");
+    },
+    {
+      adminToken: "new-admin-token",
+      linkKey: "new-admin-token",
+      issueLinkKey: "old-admin-token",
+    },
   );
 });
 
@@ -738,4 +932,49 @@ test("tunables GET/PUT round-trip persists to the tunables table and flips ident
     });
     assert.equal(bad.status, 400);
   });
+});
+
+test("malformed stored tunable value falls back to config in both directions", async () => {
+  await withFixture(async (f) => {
+    const raw = new Database(f.dbPath);
+    try {
+      raw
+        .prepare(
+          "INSERT INTO tunables (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .run("identity.device_wall", "garbage");
+    } finally {
+      raw.close();
+    }
+    const identity = createIdentity({ db: f.db, cfg: f.cfg });
+    f.db.rememberDevice(f.person.id, "hash-garbage", "2026-12-13T00:00:00.000Z");
+    assert.equal(
+      identity.deviceGate(f.person.id),
+      "code-required",
+      "config deviceWall=true remains the fallback",
+    );
+  });
+
+  await withFixture(
+    async (f) => {
+      const raw = new Database(f.dbPath);
+      try {
+        raw
+          .prepare(
+            "INSERT INTO tunables (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+          )
+          .run("identity.device_wall", "garbage");
+      } finally {
+        raw.close();
+      }
+      const identity = createIdentity({ db: f.db, cfg: f.cfg });
+      f.db.rememberDevice(f.person.id, "hash-garbage", "2026-12-13T00:00:00.000Z");
+      assert.equal(
+        identity.deviceGate(f.person.id),
+        "grace",
+        "config deviceWall=false remains the fallback",
+      );
+    },
+    { cfg: { identity: { deviceWall: false } } },
+  );
 });
