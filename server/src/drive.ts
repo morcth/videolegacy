@@ -255,23 +255,37 @@ async function verifyRemoteWith(local: string, remote: string, rclonePath?: stri
 }
 
 /**
- * Reclaim crash-leftover mirror temp files in one destination directory:
- * only regular files whose name contains our `.tmp-` marker are removed
- * (best-effort; non-tmp files are never touched — the never-delete rule).
+ * Mirror temp files older than this are crash leftovers eligible for
+ * reclamation; 10 minutes is far beyond any live copy→rename window
+ * (seconds in practice) yet bounded, so a concurrent writer's in-flight
+ * `.tmp-*` file is never swept.
  */
-function sweepStaleMirrorTemps(dir: string): void {
+export const MIRROR_TMP_STALE_MS = 10 * 60_000;
+
+/**
+ * Reclaim crash-leftover mirror temp files in one destination directory:
+ * only regular files whose name contains our `.tmp-` marker AND whose
+ * mtime is older than `staleAfterMs` are removed (best-effort; non-tmp
+ * files and fresh/live temps are never touched — the never-delete rule).
+ */
+function sweepStaleMirrorTemps(dir: string, staleAfterMs: number = MIRROR_TMP_STALE_MS): void {
   let entries;
   try {
     entries = readdirSync(dir, { withFileTypes: true });
   } catch {
     return;
   }
+  const cutoff = Date.now() - staleAfterMs;
   for (const entry of entries) {
     if (!entry.isFile() || !entry.name.includes(".tmp-")) {
       continue;
     }
+    const full = join(dir, entry.name);
     try {
-      rmSync(join(dir, entry.name), { force: true });
+      if (statSync(full).mtimeMs >= cutoff) {
+        continue; // fresh — possibly another writer's live temp
+      }
+      rmSync(full, { force: true });
     } catch {
       // best-effort; a leftover temp never fails the real write
     }

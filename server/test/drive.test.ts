@@ -11,6 +11,7 @@ import {
   readdirSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { createServer as createTcpServer } from "node:net";
@@ -710,7 +711,7 @@ test("reconcile records mirror-check-failed for a local read error and continues
   }
 });
 
-test("mirror write sweeps stale .tmp-* siblings and leaves non-tmp files untouched", async () => {
+test("mirror write sweeps only stale .tmp-* siblings and leaves fresh temps and non-tmp files untouched", async () => {
   const remote = makeLocalRemote();
   const dataDir = mkdtempSync(join(tmpdir(), "videolegacy-drive-tmpsweep-"));
   const localDir = mkdtempSync(join(tmpdir(), "videolegacy-drive-tmpsrc-"));
@@ -727,14 +728,23 @@ test("mirror write sweeps stale .tmp-* siblings and leaves non-tmp files untouch
       await drive.copyToDrive(local, rel);
       const stale = `${mirrorFile}.tmp-999999-1700000000000-deadbeef`;
       const otherStale = join(destDir, "another — video.json.tmp-1-2-abc123");
+      const fresh = `${mirrorFile}.tmp-${process.pid}-${Date.now()}-livewrite`;
       const nonTmp = join(destDir, "notes.txt");
       writeFileSync(stale, "stale temp bytes");
       writeFileSync(otherStale, "stale temp bytes");
+      writeFileSync(fresh, "live temp bytes");
       writeFileSync(nonTmp, "keep me");
+      // Backdate the two stale temps well past the reclaim threshold; the
+      // fresh temp keeps its current mtime (a live concurrent copy's window).
+      const staleWhen = new Date(Date.now() - 60 * 60_000);
+      utimesSync(stale, staleWhen, staleWhen);
+      utimesSync(otherStale, staleWhen, staleWhen);
 
       await drive.copyToDrive(local, rel);
       assert.equal(existsSync(stale), false, "the stale .tmp-* sibling must be reclaimed");
       assert.equal(existsSync(otherStale), false, "all stale .tmp-* siblings are swept");
+      assert.equal(existsSync(fresh), true, "a fresh .tmp-* file (live mtime) must NOT be swept");
+      assert.equal(readFileSync(fresh, "utf8"), "live temp bytes");
       assert.equal(existsSync(nonTmp), true, "non-tmp files are never touched");
       assert.equal(readFileSync(nonTmp, "utf8"), "keep me");
       assert.equal(readFileSync(mirrorFile, "utf8"), "fresh bytes\n");
@@ -841,62 +851,79 @@ test("checkRclone reports a missing binary in plain language and accepts a worki
 });
 
 test("boot without rclone emits the plain-language missing-rclone event and still serves health", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "videolegacy-boot-rclone-"));
-  const publicPort = await freePort();
-  const adminPort = await freePort();
   const entry = resolve(dirname(fileURLToPath(import.meta.url)), "../src/index.js");
-  const child = spawn(process.execPath, [entry], {
-    env: {
-      ...process.env,
-      PORT: String(publicPort),
-      ADMIN_PORT: String(adminPort),
-      DATA_DIR: dir,
-      DB_PATH: join(dir, "test.db"),
-      BASE_URL: `http://localhost:${publicPort}`,
-      PATH: "/nonexistent-bin",
-      RCLONE_PATH: "/nonexistent-bin/rclone",
-      RCLONE_REMOTE: "test",
-    },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  let output = "";
-  child.stdout.on("data", (chunk: Buffer) => {
-    output += chunk.toString("utf8");
-  });
-  child.stderr.on("data", (chunk: Buffer) => {
-    output += chunk.toString("utf8");
-  });
-  try {
-    const deadline = Date.now() + 10_000;
-    for (;;) {
-      try {
-        const res = await fetch(`http://127.0.0.1:${publicPort}/api/health`);
-        if (res.ok) break;
-      } catch {
-        // not up yet
-      }
-      if (Date.now() > deadline) {
-        throw new Error(`server never became healthy; output:\n${output}`);
-      }
-      await new Promise((r) => setTimeout(r, 100));
+  // The released ephemeral port can be grabbed by a parallel test file (or
+  // the OS can hand the same port to both probes) before the child binds;
+  // retry on EADDRINUSE with fresh ports so the pin is not port-race flaky.
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const dir = mkdtempSync(join(tmpdir(), "videolegacy-boot-rclone-"));
+    const publicPort = await freePort();
+    let adminPort = await freePort();
+    while (adminPort === publicPort) {
+      adminPort = await freePort();
     }
-    assert.match(output, /rclone is not available/);
-    assert.match(output, /scripts\/e2e-env\.sh/);
-  } finally {
-    if (child.exitCode === null) {
-      child.kill("SIGTERM");
-      await new Promise<void>((resolveExit) => {
-        const timer = setTimeout(() => {
-          child.kill("SIGKILL");
-          resolveExit();
-        }, 3_000);
-        child.once("exit", () => {
-          clearTimeout(timer);
-          resolveExit();
+    const child = spawn(process.execPath, [entry], {
+      env: {
+        ...process.env,
+        PORT: String(publicPort),
+        ADMIN_PORT: String(adminPort),
+        DATA_DIR: dir,
+        DB_PATH: join(dir, "test.db"),
+        BASE_URL: `http://localhost:${publicPort}`,
+        PATH: "/nonexistent-bin",
+        RCLONE_PATH: "/nonexistent-bin/rclone",
+        RCLONE_REMOTE: "test",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let output = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      output += chunk.toString("utf8");
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      output += chunk.toString("utf8");
+    });
+    try {
+      const deadline = Date.now() + 10_000;
+      for (;;) {
+        if (child.exitCode !== null) {
+          throw new Error(`server exited ${child.exitCode} before health; output:\n${output}`);
+        }
+        try {
+          const res = await fetch(`http://127.0.0.1:${publicPort}/api/health`);
+          if (res.ok) break;
+        } catch {
+          // not up yet
+        }
+        if (Date.now() > deadline) {
+          throw new Error(`server never became healthy; output:\n${output}`);
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.match(output, /rclone is not available/);
+      assert.match(output, /scripts\/e2e-env\.sh/);
+      return;
+    } catch (err) {
+      if (attempt < 3 && /EADDRINUSE/.test(output)) {
+        continue;
+      }
+      throw err;
+    } finally {
+      if (child.exitCode === null) {
+        child.kill("SIGTERM");
+        await new Promise<void>((resolveExit) => {
+          const timer = setTimeout(() => {
+            child.kill("SIGKILL");
+            resolveExit();
+          }, 3_000);
+          child.once("exit", () => {
+            clearTimeout(timer);
+            resolveExit();
+          });
         });
-      });
+      }
+      rmSync(dir, { recursive: true, force: true });
     }
-    rmSync(dir, { recursive: true, force: true });
   }
 });
 
