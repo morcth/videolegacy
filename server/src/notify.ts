@@ -602,8 +602,13 @@ export function createNotify(deps: NotifyDeps): Notify {
       log(`notify: nightly backup already done for ${day} — skipped`);
       return;
     }
-    const tmp = mkdtempSync(join(tmpdir(), "videolegacy-backup-"));
+    let tmp: string | undefined;
     try {
+      // Temp-dir creation is inside the failure-covered path: an OS/tmpdir
+      // failure must record the day-deduped backup-failed event and rethrow
+      // like every snapshot/rclone/write failure (and finally must not try
+      // to clean up a directory that never existed).
+      tmp = mkdtempSync(join(tmpdir(), "videolegacy-backup-"));
       const dbName = `videolegacy-${day}.db`;
       const logName = `videolegacy-${day}-events.jsonl`;
       const dbSnapshot = join(tmp, dbName);
@@ -673,7 +678,9 @@ export function createNotify(deps: NotifyDeps): Notify {
       }
       throw err;
     } finally {
-      rmSync(tmp, { recursive: true, force: true });
+      if (tmp !== undefined) {
+        rmSync(tmp, { recursive: true, force: true });
+      }
     }
   }
 

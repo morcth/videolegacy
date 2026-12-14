@@ -1086,4 +1086,31 @@ test("backupNightly failure does not mark the day done — a later retry the sam
   );
 });
 
+test("backupNightly temp-dir creation failure also records one backup-failed event per day and rethrows", async () => {
+  const clock = new FakeClock(new Date(2026, 11, 14, 23, 0, 0, 0).getTime());
+  const prevTmp = process.env.TMPDIR;
+  await withNotify(
+    async (h) => {
+      const notADir = join(h.dir, "not-a-directory");
+      writeFileSync(notADir, "regular file blocks mkdtempSync");
+      process.env.TMPDIR = notADir;
+      try {
+        await assert.rejects(() => h.notify.backupNightly(), /ENOTDIR|not a directory/i);
+        const failed = () => h.db.listSystemEvents().filter((e) => e.kind === "backup-failed");
+        assert.equal(failed().length, 1, "mkdtempSync failure is recorded as backup-failed");
+        assert.match(failed()[0].detail ?? "", /ENOTDIR|not a directory/i);
+        assert.equal(h.db.getSystemState(BACKUP_LAST_DAY_KEY), undefined, "day not marked done");
+
+        // Same-day re-fire: deduped, no duplicate event.
+        await assert.rejects(() => h.notify.backupNightly(), /ENOTDIR|not a directory/i);
+        assert.equal(failed().length, 1);
+      } finally {
+        if (prevTmp === undefined) delete process.env.TMPDIR;
+        else process.env.TMPDIR = prevTmp;
+      }
+    },
+    { clock, rclone: async () => "" },
+  );
+});
+
 
