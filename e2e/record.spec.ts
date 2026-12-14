@@ -30,7 +30,7 @@
  *     mailer replaced by the product's own identity module against the
  *     same store) returns the page: the fresh link, remembered, greeting.
  */
-import { existsSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import Database from "better-sqlite3";
@@ -107,6 +107,21 @@ function takeEventKinds(dbPath, takeId) {
   }
 }
 
+/** All files under a directory (recursive), for the Drive/mirror assertions. */
+function walkFiles(root) {
+  if (!existsSync(root)) return [];
+  const out = [];
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    const full = join(root, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...walkFiles(full));
+    } else if (entry.isFile()) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
 test("full flow: fake camera → chunks ≤ 15 MB → one intact, ffprobe-valid file → Saved", async ({ page }) => {
   const rt = runtime();
   const token = await freshLink(rt);
@@ -178,12 +193,14 @@ test("full flow: fake camera → chunks ≤ 15 MB → one intact, ffprobe-valid 
   expect(row.bytes, "row.bytes must equal the file's size on disk").toBe(fileSize);
   expect(row.mime).toMatch(/^video\//);
 
-  // The pipeline (Task 9) is live in this server: the finish hook fires
-  // the moment the take flips to finalizing, and with no Drive wired yet
-  // (Task 10) the honest terminal state is `failed` — the default drive
-  // boundary refuses rather than faking success. The poll proves the
-  // worker ran the take through probe → upload-refused → failed; the
-  // not-wired default's semantics are pinned in pipeline.test.ts.
+  // Task 10's real Drive is wired into this server against a throwaway
+  // local alias remote (global-setup): the pipeline probes, copies the
+  // original + derived archive + sidecar to the remote AND the local
+  // mirror, and verifies both. The local backend cannot create public
+  // links, so the share-link step lands on the pinned retryable failure:
+  // status `failed` with a `failed-share` event — never `failed-upload`.
+  // This proves the take progressed past failed-upload end-to-end, the
+  // remote and mirror hold the files, and nothing local was deleted.
   await expect
     .poll(
       async () => {
@@ -193,6 +210,17 @@ test("full flow: fake camera → chunks ≤ 15 MB → one intact, ffprobe-valid 
       { timeout: 15_000 },
     )
     .toBe("failed");
+  const kinds = takeEventKinds(rt.dbPath, takeId);
+  expect(kinds, `events: ${kinds.join(", ")}`).toContain("failed-share");
+  expect(kinds).not.toContain("failed-upload");
+  const remoteFiles = walkFiles(rt.driveDir);
+  const mirrorFiles = walkFiles(rt.mirrorDir);
+  expect(remoteFiles.length, "the Drive remote must hold the uploaded archive files").toBeGreaterThan(0);
+  expect(mirrorFiles.length, "the local mirror must hold the same archive files (I6)").toBeGreaterThan(0);
+  expect(
+    mirrorFiles.some((f) => f.endsWith(" — video.json")),
+    `mirror files: ${mirrorFiles.join(", ")}`,
+  ).toBe(true);
 
   // I3/I6 after the pipeline ran: the local mirror is the second location
   // of record — the take file is retained untouched, never deleted.

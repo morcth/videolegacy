@@ -17,8 +17,10 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import Database from "better-sqlite3";
 import { generateTakeId } from "../src/tokens.js";
 import { openDb, type Db, type EventRow, type Person, type TakeRow } from "../src/db.js";
+import { LINK_NOT_SUPPORTED_MARKER } from "../src/drive.js";
 import {
   buildNormalizeArgs,
   createPipeline,
@@ -756,6 +758,242 @@ test("a throwing processTake never kills the worker — the tick resolves and th
     await worker.tick();
     assert.equal(env.db.getTake(idA)?.status, "saved");
     assert.equal(env.db.getTake(idB)?.status, "saved");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Task 10 — retry queue, stuck-take re-poll, ffmpeg watchdog, collisions,
+// and the link retryable-failure contract.
+// ---------------------------------------------------------------------------
+
+/** Backdate a take's events in the SQLite store (operator telemetry uses wall time). */
+function backdateEvents(env: Env, takeId: string, iso: string): void {
+  const raw = new Database(join(env.dir, "test.db"));
+  try {
+    raw.prepare("UPDATE events SET at = ? WHERE take_id = ?").run(iso, takeId);
+  } finally {
+    raw.close();
+  }
+}
+
+test("failed-upload retry queue: not retried before the cadence, re-driven after silence, then saved", async () => {
+  await withEnv(async (env) => {
+    const id = env.seedTake({ kind: "video", file: MP4_FIXTURE });
+    let copyAttempts = 0;
+    let failNextCopy = true;
+    const drive: Drive = {
+      async copyToDrive() {
+        copyAttempts++;
+        if (failNextCopy) {
+          failNextCopy = false;
+          throw new Error("drive quota exceeded");
+        }
+      },
+      async verifyRemote() {
+        return true;
+      },
+      async shareLink() {
+        return "https://drive.example/retry-ok";
+      },
+    };
+    const { arrivals, failures, notify } = makeFakeNotify();
+    const pipeline = createPipeline({ db: env.db, dataDir: env.dir, drive, notify, log: () => {} });
+    const worker = createPipelineWorker({ pipeline, db: env.db, log: () => {} });
+
+    await pipeline.processTake(id);
+    assert.equal(env.db.getTake(id)?.status, "failed");
+    const firstEvents = env.db.eventsForTake(id);
+    assert.ok(firstEvents.some((e) => e.kind === "failed-upload"));
+    assert.equal(failures.length, 1, "the first failure emails Josh");
+    assert.equal(copyAttempts, 1);
+
+    // Before the retry cadence: a tick does not touch the failed take.
+    await worker.tick();
+    assert.equal(env.db.getTake(id)?.status, "failed");
+    assert.equal(copyAttempts, 1, "no retry before the cadence elapsed");
+
+    // Backdate the failure well past the cadence: the next tick re-drives it.
+    backdateEvents(env, id, new Date(Date.now() - 60 * 60_000).toISOString());
+    await worker.tick();
+    assert.equal(env.db.getTake(id)?.status, "saved");
+    assert.equal(env.db.getTake(id)?.watch_url, "https://drive.example/retry-ok");
+    // 1 failed original attempt + 3 successful copies on the retry
+    // (original, derived archive, sidecar)
+    assert.equal(copyAttempts, 4);
+    assert.equal(arrivals.length, 1);
+    assert.equal(failures.length, 1, "a successful retry does not re-email a failure");
+    const kinds = env.db.eventsForTake(id).map((e) => e.kind);
+    assert.ok(kinds.includes("requeued-retry"), `events: ${JSON.stringify(kinds)}`);
+    assert.ok(kinds.includes("failed-upload"));
+  });
+});
+
+test("link failure is a retryable failure: failed-share recorded digest-visibly, retry saves the take", async () => {
+  await withEnv(async (env) => {
+    const id = env.seedTake({ kind: "video", file: MP4_FIXTURE });
+    let shareAttempts = 0;
+    let failShare = true;
+    const drive: Drive = {
+      async copyToDrive() {},
+      async verifyRemote() {
+        return true;
+      },
+      async shareLink() {
+        shareAttempts++;
+        if (failShare) {
+          failShare = false;
+          throw new Error(
+            `${LINK_NOT_SUPPORTED_MARKER}: remote does not support public links`,
+          );
+        }
+        return "https://drive.example/linked-after-retry";
+      },
+    };
+    const { arrivals, failures, notify } = makeFakeNotify();
+    const pipeline = createPipeline({ db: env.db, dataDir: env.dir, drive, notify, log: () => {} });
+    const worker = createPipelineWorker({ pipeline, db: env.db, log: () => {} });
+
+    await pipeline.processTake(id);
+    const failedRow = env.db.getTake(id);
+    assert.equal(failedRow?.status, "failed");
+    assert.equal(failedRow?.watch_url, null);
+    const failedEvent = env.db.eventsForTake(id).find((e) => e.kind === "failed-share");
+    assert.ok(failedEvent !== undefined, "link failure must be recorded as failed-share");
+    assert.ok(failedEvent.detail?.includes(LINK_NOT_SUPPORTED_MARKER));
+    assert.equal(failures.length, 1);
+    assert.equal(shareAttempts, 1);
+    // The spec: a take appears only once its Drive copy AND link are confirmed.
+    assert.deepEqual(env.db.listTakesForPerson(env.person.id), []);
+
+    backdateEvents(env, id, new Date(Date.now() - 60 * 60_000).toISOString());
+    await worker.tick();
+    assert.equal(env.db.getTake(id)?.status, "saved");
+    assert.equal(env.db.getTake(id)?.watch_url, "https://drive.example/linked-after-retry");
+    assert.equal(arrivals.length, 1);
+    assert.equal(shareAttempts, 2);
+    const kinds = env.db.eventsForTake(id).map((e) => e.kind);
+    assert.ok(kinds.includes("requeued-retry"), `events: ${JSON.stringify(kinds)}`);
+  });
+});
+
+test("worker re-polls a take stuck in staged/normalizing/uploading after the threshold — safe re-processing", async () => {
+  await withEnv(async (env) => {
+    const stuckId = env.seedTake({ kind: "video", file: MP4_FIXTURE, startedAt: STARTED_AT });
+    const recentId = env.seedTake({ kind: "video", file: MP4_FIXTURE, startedAt: STARTED_AT_LATER });
+    const raw = new Database(join(env.dir, "test.db"));
+    try {
+      const old = new Date(Date.now() - 60 * 60_000).toISOString();
+      const now = new Date().toISOString();
+      raw.prepare("UPDATE takes SET status = 'uploading', status_at = ? WHERE id = ?").run(old, stuckId);
+      raw.prepare("UPDATE takes SET status = 'normalizing', status_at = ? WHERE id = ?").run(now, recentId);
+    } finally {
+      raw.close();
+    }
+    const { calls, drive } = makeFakeDrive();
+    const { notify } = makeFakeNotify();
+    const pipeline = createPipeline({ db: env.db, dataDir: env.dir, drive, notify, log: () => {} });
+    const worker = createPipelineWorker({ pipeline, db: env.db, log: () => {} });
+
+    await worker.tick();
+    assert.equal(env.db.getTake(stuckId)?.status, "saved", "the stale stuck take was re-driven and saved");
+    assert.equal(
+      env.db.getTake(recentId)?.status,
+      "normalizing",
+      "a recent in-progress take below the threshold is left alone",
+    );
+    const stuckEventKinds = env.db.eventsForTake(stuckId).map((e) => e.kind);
+    assert.ok(stuckEventKinds.includes("requeued-stuck"), `events: ${JSON.stringify(stuckEventKinds)}`);
+    const original = join(env.dir, "takes", stuckId);
+    assert.equal(
+      calls.filter((c) => c.method === "copyToDrive" && c.local === original).length,
+      1,
+      "the re-driven take is processed exactly once (atomic claim + single-flight)",
+    );
+    assert.equal(calls.filter((c) => c.method === "shareLink").length, 1);
+
+    // Backdating the recent take past the threshold re-drives it too.
+    const raw2 = new Database(join(env.dir, "test.db"));
+    try {
+      raw2
+        .prepare("UPDATE takes SET status_at = ? WHERE id = ?")
+        .run(new Date(Date.now() - 60 * 60_000).toISOString(), recentId);
+    } finally {
+      raw2.close();
+    }
+    await worker.tick();
+    assert.equal(env.db.getTake(recentId)?.status, "saved");
+  });
+});
+
+test("ffmpeg watchdog: kills a hung normalize, records stuck-normalize, saves-with-original, and releases the chain", async () => {
+  await withEnv(async (env) => {
+    const firstId = env.seedTake({ kind: "video", file: WEBM_FIXTURE, startedAt: STARTED_AT });
+    const secondId = env.seedTake({ kind: "video", file: WEBM_FIXTURE, startedAt: STARTED_AT_LATER });
+    const { calls, drive } = makeFakeDrive();
+    const { arrivals, failures, notify } = makeFakeNotify();
+    const pipeline = createPipeline({
+      db: env.db,
+      dataDir: env.dir,
+      drive,
+      notify,
+      log: () => {},
+      ffmpegWatchdogMs: 10,
+    });
+
+    const started = Date.now();
+    await pipeline.processTake(firstId);
+    await pipeline.processTake(secondId);
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 10_000, `the watchdog must unblock the serialization chain (took ${elapsed} ms)`);
+
+    for (const id of [firstId, secondId]) {
+      const row = env.db.getTake(id);
+      assert.ok(row !== undefined);
+      assert.equal(row.status, "saved", "the original is archived; spec §6.4 keeps a normalize failure saved");
+      const events = env.db.eventsForTake(id);
+      const kinds = events.map((e) => e.kind);
+      assert.ok(kinds.includes("stuck-normalize"), `events: ${JSON.stringify(kinds)}`);
+      assert.ok(!kinds.includes("failed-normalize"), "the watchdog event is its own disposition");
+    }
+    // Once killed, the original is the archived media, sidecar/link succeed,
+    // and the failure email fires instead of the arrival email.
+    assert.equal(failures.length, 2);
+    assert.equal(arrivals.length, 0);
+    const firstShare = calls.find((c) => c.method === "shareLink" && c.remote?.includes("originals/"));
+    assert.ok(firstShare !== undefined, "the saved-with-original path links the original");
+  });
+});
+
+test("same-person same-minute takes get distinct remote paths via the -2 collision slot", async () => {
+  await withEnv(async (env) => {
+    const firstId = env.seedTake({
+      kind: "video",
+      file: MP4_FIXTURE,
+      startedAt: "2026-12-13T14:20:33.000Z",
+    });
+    const secondId = env.seedTake({
+      kind: "video",
+      file: MP4_FIXTURE,
+      startedAt: "2026-12-13T14:20:55.000Z",
+    });
+    const { calls, drive } = makeFakeDrive();
+    const { notify } = makeFakeNotify();
+    const pipeline = createPipeline({ db: env.db, dataDir: env.dir, drive, notify, log: () => {} });
+
+    await pipeline.processTake(firstId);
+    await pipeline.processTake(secondId);
+
+    const firstCopies = calls.filter((c) => c.method === "copyToDrive" && c.local === join(env.dir, "takes", firstId));
+    const secondCopies = calls.filter((c) => c.method === "copyToDrive" && c.local === join(env.dir, "takes", secondId));
+    assert.ok(firstCopies.length >= 1 && secondCopies.length >= 1);
+    assert.equal(firstCopies[0].remote, "Family Stories/Mom/2026/2026-12-13 1420 — video.mp4");
+    assert.equal(secondCopies[0].remote, "Family Stories/Mom/2026/2026-12-13 1420 — video-2.mp4");
+    const secondSidecar = calls.find(
+      (c) => c.method === "copyToDrive" && c.local === `${join(env.dir, "takes", secondId)}.json`,
+    );
+    assert.equal(secondSidecar?.remote, "Family Stories/Mom/2026/2026-12-13 1420 — video-2.json");
+    const secondShare = calls.find((c) => c.method === "shareLink" && c.remote?.includes("video-2"));
+    assert.equal(secondShare?.remote, "Family Stories/Mom/2026/2026-12-13 1420 — video-2.mp4");
   });
 });
 

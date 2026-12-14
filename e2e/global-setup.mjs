@@ -6,7 +6,11 @@
  *   3. seed one person + one active token via the real `Db`,
  *   4. boot the compiled server (`dist/server/src/index.js`) with env —
  *      the same env surface production uses (PORT/ADMIN_PORT/DATA_DIR/
- *      DB_PATH/BASE_URL),
+ *      DB_PATH/BASE_URL/RCLONE_CONFIG/RCLONE_REMOTE), with a throwaway
+ *      rclone config pointing a local alias remote at <runDir>/drive (no
+ *      credentials — Task 10's real drive path runs end-to-end; the local
+ *      backend cannot create public links, so the link step exercises the
+ *      pinned not-supported retryable failure),
  *   5. wait for /api/health,
  *   6. hand the runtime to the specs via process.env
  *      VIDEOLEGACY_E2E_RUNTIME (the documented globalSetup→tests channel;
@@ -18,11 +22,12 @@
  * crashed run can never collide with (or be mistaken for) this one.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createServer as createTcpServer } from "node:net";
+import { rcloneBinary } from "./dev-host-env.mjs";
 
 const e2eDir = fileURLToPath(new URL(".", import.meta.url));
 const repoRoot = join(e2eDir, "..");
@@ -40,6 +45,20 @@ export default async function globalSetup() {
   const runDir = mkdtempSync(join(tmpdir(), "videolegacy-e2e-"));
   const dataDir = join(runDir, "data");
   const dbPath = join(runDir, "videolegacy.db");
+  const driveDir = join(runDir, "drive");
+  mkdirSync(driveDir, { recursive: true });
+  const rcloneConfig = join(runDir, "rclone.conf");
+  const rclone = rcloneBinary();
+  const rcloneSetup = spawnSync(
+    rclone,
+    ["config", "create", "e2e", "alias", `remote=${driveDir}`],
+    { env: { ...process.env, RCLONE_CONFIG: rcloneConfig }, encoding: "utf8" },
+  );
+  if (rcloneSetup.error !== undefined || rcloneSetup.status !== 0) {
+    throw new Error(
+      `e2e rclone config create failed: ${rcloneSetup.stderr || String(rcloneSetup.error)}`,
+    );
+  }
 
   // Seed via the real store: one person, one active link. The token is
   // minted by Db.issueToken and only its sha256 is stored — the raw token
@@ -62,6 +81,11 @@ export default async function globalSetup() {
       DATA_DIR: dataDir,
       DB_PATH: dbPath,
       BASE_URL: baseUrl,
+      RCLONE_CONFIG: rcloneConfig,
+      RCLONE_REMOTE: "e2e",
+      // Explicitly use the resolved binary (the dev-host fallback path is
+      // not on PATH); empty for a PATH-installed production image.
+      RCLONE_PATH: rclone === "rclone" ? "" : rclone,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -86,6 +110,8 @@ ${serverLog.join("")}`,
     personId: person.id,
     dataDir,
     dbPath,
+    driveDir,
+    mirrorDir: join(dataDir, "mirror"),
   });
   console.log(`[e2e] server ${baseUrl} (admin :${adminPort}) — data ${dataDir}, person "Mom", token ${token}`);
 

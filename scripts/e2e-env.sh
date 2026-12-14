@@ -19,15 +19,22 @@
 # dependency), falling back to /tmp/ffapt; Chromium's launch env is added
 # only when the extraction exists.
 #
+# Task 10 adds rclone to the same recipe: the official release binary from
+# downloads.rclone.org lands at /tmp/rclone/rclone (dev-host tooling only;
+# Task 13's Docker sweep owns the production rclone pin). The server and
+# tests resolve rclone PATH-first with this /tmp fallback.
+#
 # Usage:
 #   scripts/e2e-env.sh            # (re-)create the extraction (needs network)
 #   scripts/e2e-env.sh --check    # verify what is present right now
 #
-# Everything lands under ${FFAPT_ROOT:-/tmp/ffapt} — nothing is installed,
-# no root is used, and deleting the directory removes it completely.
+# Everything lands under ${FFAPT_ROOT:-/tmp/ffapt} and
+# ${RCLONE_ROOT:-/tmp/rclone} — nothing is installed, no root is used, and
+# deleting those directories removes it completely.
 set -euo pipefail
 
 ROOT="${FFAPT_ROOT:-/tmp/ffapt}"
+RCLONE_ROOT="${RCLONE_ROOT:-/tmp/rclone}"
 
 # apt, but with all writable state under $ROOT (no root, no touch on the
 # system's dpkg state — it is only READ for the installed-packages view)
@@ -62,6 +69,14 @@ check() {
   fi
   if [ ! -f "$ROOT/fontconfig/fonts.conf" ]; then
     echo "MISSING: $ROOT/fontconfig/fonts.conf (run: $0)"
+    status=1
+  fi
+  if [ -x "$RCLONE_ROOT/rclone" ]; then
+    "$RCLONE_ROOT/rclone" version | head -1
+  elif command -v rclone > /dev/null; then
+    echo "system rclone on PATH: $(command -v rclone) ($(rclone version | head -1))"
+  else
+    echo "MISSING: $RCLONE_ROOT/rclone (run: $0)"
     status=1
   fi
   if command -v node > /dev/null; then
@@ -127,12 +142,26 @@ cat > "$ROOT/fontconfig/fonts.conf" << EOF
 </fontconfig>
 EOF
 
-# 5. browsers: idempotent (cached at \$XDG_CACHE_HOME/ms-playwright)
+# 5. rclone (Task 10): official release binary, idempotent. The zip
+#    unpacks to rclone-v<version>-linux-amd64/rclone; save just the binary
+#    at $RCLONE_ROOT/rclone. downloads.rclone.org is the official source.
+if [ ! -x "$RCLONE_ROOT/rclone" ] && ! command -v rclone > /dev/null; then
+  echo "installing rclone into $RCLONE_ROOT/rclone…"
+  mkdir -p "$RCLONE_ROOT"
+  rclone_tmp="$(mktemp -d)"
+  curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o "$rclone_tmp/rclone.zip"
+  unzip -q "$rclone_tmp/rclone.zip" -d "$rclone_tmp"
+  cp "$rclone_tmp"/rclone-v*-linux-amd64/rclone "$RCLONE_ROOT/rclone"
+  chmod +x "$RCLONE_ROOT/rclone"
+  rm -rf "$rclone_tmp"
+fi
+
+# 6. browsers: idempotent (cached at \$XDG_CACHE_HOME/ms-playwright)
 (
   cd "$(dirname "$0")/.."
   npx playwright install chromium
 )
 
-# 6. verify
+# 7. verify
 echo
 check

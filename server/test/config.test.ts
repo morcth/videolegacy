@@ -9,6 +9,8 @@ test("loadConfig returns the spec defaults for an empty env", () => {
     baseUrl: "http://localhost:8080",
     dbPath: "data/videolegacy.db",
     dataDir: "data",
+    rcloneRemote: "gdrive",
+    rclonePath: "",
     identity: { deviceWall: true },
     limits: {
       maxBodyBytes: 15_728_640,
@@ -27,6 +29,8 @@ test("loadConfig reads every value from env", () => {
       BASE_URL: "https://stories.example.com",
       DB_PATH: "var/other.db",
       DATA_DIR: "var",
+      RCLONE_REMOTE: "archive",
+      RCLONE_PATH: "/opt/rclone/rclone",
       DEVICE_WALL: "false",
       MAX_BODY_BYTES: "1000",
       QUEUE_CAP_BYTES: "2000",
@@ -39,6 +43,8 @@ test("loadConfig reads every value from env", () => {
       baseUrl: "https://stories.example.com",
       dbPath: "var/other.db",
       dataDir: "var",
+      rcloneRemote: "archive",
+      rclonePath: "/opt/rclone/rclone",
       identity: { deviceWall: false },
       limits: {
         maxBodyBytes: 1000,

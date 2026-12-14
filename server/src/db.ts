@@ -166,6 +166,17 @@ const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX idx_events_take ON events(take_id, id);
     `,
   },
+  {
+    id: 7,
+    name: "take_status_timestamp",
+    // Task 10, additive: when the current status was entered — the stuck-take
+    // re-poll's age basis. Existing rows backfill from started_at (old
+    // stuck staged/normalizing/uploading rows become recoverable).
+    sql: `
+      ALTER TABLE takes ADD COLUMN status_at TEXT;
+      UPDATE takes SET status_at = started_at WHERE status_at IS NULL;
+    `,
+  },
 ];
 
 interface TokenRow {
@@ -234,9 +245,12 @@ export interface RecoveryRow {
 /**
  * One pipeline event (Task 9, spec §6.4's per-take event log): what the
  * pipeline did or failed to do with a take — `failed-probe`,
- * `failed-normalize`, `empty-take`, `failed-upload`, `failed-share`,
- * `failed-sidecar`, `notify-failed`. `detail` is operator-facing context
- * (error text, byte counts), never plain-language user copy.
+ * `failed-normalize`, `stuck-normalize`, `empty-take`, `failed-upload`,
+ * `failed-share`, `failed-sidecar`, `notify-failed`, the retry-queue
+ * `requeued-stuck` / `requeued-retry`, and the weekly reconcile's
+ * `mirror-missing-local` / `mirror-missing-remote` / `mirror-drift` /
+ * `mirror-check-failed` / `mirror-unprobeable`. `detail` is operator-facing
+ * context (error text, byte counts), never plain-language user copy.
  */
 export interface EventRow {
   id: number;
@@ -285,6 +299,10 @@ interface Statements {
   listTakesByStatus: Database.Statement;
   insertEvent: Database.Statement;
   listEventsForTake: Database.Statement;
+  listTakesInStamp: Database.Statement;
+  listStuckPipelineTakes: Database.Statement;
+  setTakeFinalizingIfStatus: Database.Statement;
+  setTakeFinalizingIfFailed: Database.Statement;
 }
 
 function toPerson(row: PersonRow): Person {
@@ -377,7 +395,7 @@ export class Db {
         "UPDATE takes SET last_seen_at = ? WHERE id = ? AND status = 'open'",
       ),
       finalizeTake: this.db.prepare(
-        "UPDATE takes SET status = 'finalizing', duration = ?, mime = ? WHERE id = ? AND status = 'open'",
+        "UPDATE takes SET status = 'finalizing', duration = ?, mime = ?, status_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND status = 'open'",
       ),
       insertJournal: this.db.prepare(
         `INSERT INTO chunk_journal (take_id, "offset", length, sha256) VALUES (?, ?, ?, ?)`,
@@ -427,9 +445,11 @@ export class Db {
       ),
       deleteRecoveryCode: this.db.prepare("DELETE FROM recovery_codes WHERE person_id = ?"),
       claimTakeForPipeline: this.db.prepare(
-        "UPDATE takes SET status = 'staged' WHERE id = ? AND status = 'finalizing'",
+        "UPDATE takes SET status = 'staged', status_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND status = 'finalizing'",
       ),
-      setTakeStatus: this.db.prepare("UPDATE takes SET status = ? WHERE id = ?"),
+      setTakeStatus: this.db.prepare(
+        "UPDATE takes SET status = ?, status_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?",
+      ),
       setTakeWatchUrl: this.db.prepare("UPDATE takes SET watch_url = ? WHERE id = ?"),
       backfillTakeDuration: this.db.prepare(
         "UPDATE takes SET duration = ? WHERE id = ? AND duration IS NULL",
@@ -446,6 +466,28 @@ export class Db {
       listEventsForTake: this.db.prepare(
         "SELECT id, take_id, kind, detail, at FROM events WHERE take_id = ? ORDER BY id",
       ),
+      listTakesInStamp: this.db.prepare(`
+        SELECT id FROM takes
+        WHERE person_id = ? AND substr(started_at, 1, 16) = ?
+        ORDER BY started_at, id
+      `),
+      listStuckPipelineTakes: this.db.prepare(`
+        SELECT id, status FROM takes
+        WHERE status IN ('staged', 'normalizing', 'uploading')
+          AND status_at IS NOT NULL
+          AND status_at < ?
+        ORDER BY started_at
+      `),
+      setTakeFinalizingIfStatus: this.db.prepare(`
+        UPDATE takes
+        SET status = 'finalizing', status_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE id = ? AND status = ?
+      `),
+      setTakeFinalizingIfFailed: this.db.prepare(`
+        UPDATE takes
+        SET status = 'finalizing', status_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+        WHERE id = ? AND status = 'failed'
+      `),
     };
   }
 
@@ -717,6 +759,83 @@ export class Db {
   /** The take's pipeline events, oldest first. */
   eventsForTake(takeId: string): EventRow[] {
     return this.stmt.listEventsForTake.all(takeId) as EventRow[];
+  }
+
+  /**
+   * The take's collision slot among its person's takes started in the same
+   * minute (UTC): 0 for the first/only take, 1 → `-2`, 2 → `-3`, ….
+   * Deterministic by (started_at, id) so retries and all variants of a take
+   * agree on the same suffix.
+   */
+  driveCollisionIndex(take: TakeRow): number {
+    const rows = this.stmt.listTakesInStamp.all(
+      take.person_id,
+      take.started_at.slice(0, 16),
+    ) as { id: string }[];
+    const index = rows.findIndex((r) => r.id === take.id);
+    return index < 0 ? 0 : index;
+  }
+
+  /**
+   * Re-queue takes left mid-pipeline (staged/normalizing/uploading) past
+   * the cutoff: set them back to `finalizing` so the pipeline's atomic
+   * claim can re-process them. Returns the takes whose status changed.
+   */
+  requeueStuckTakes(cutoffIso: string): Array<{ id: string; status: string }> {
+    const rows = this.stmt.listStuckPipelineTakes.all(cutoffIso) as Array<{
+      id: string;
+      status: string;
+    }>;
+    const requeued: Array<{ id: string; status: string }> = [];
+    for (const row of rows) {
+      const info = this.stmt.setTakeFinalizingIfStatus.run(row.id, row.status);
+      if (info.changes > 0) {
+        requeued.push(row);
+      }
+    }
+    return requeued;
+  }
+
+  /**
+   * The failed takes eligible for the retry queue: status `failed`, the
+   * most recent terminal failure event is `failed-upload` or `failed-share`,
+   * and that failure is older than the cutoff. Re-queues them to
+   * `finalizing`. Non-retryable failures (probe, empty, missing file) are
+   * never touched.
+   */
+  requeueRetryableFailedTakes(cutoffIso: string): Array<{ id: string; kind: string }> {
+    const terminal = new Set([
+      "failed-probe",
+      "failed-normalize",
+      "stuck-normalize",
+      "empty-take",
+      "take-file-missing",
+      "failed-upload",
+      "failed-share",
+    ]);
+    const failed = this.listTakesByStatus("failed");
+    const requeued: Array<{ id: string; kind: string }> = [];
+    for (const take of failed) {
+      const events = this.eventsForTake(take.id);
+      let lastFailure: EventRow | undefined;
+      for (const event of events) {
+        if (terminal.has(event.kind)) {
+          lastFailure = event;
+        }
+      }
+      if (lastFailure === undefined) continue;
+      if (lastFailure.kind !== "failed-upload" && lastFailure.kind !== "failed-share") {
+        continue;
+      }
+      if (!(lastFailure.at < cutoffIso)) {
+        continue;
+      }
+      const info = this.stmt.setTakeFinalizingIfFailed.run(take.id);
+      if (info.changes > 0) {
+        requeued.push({ id: take.id, kind: lastFailure.kind });
+      }
+    }
+    return requeued;
   }
 
   /**

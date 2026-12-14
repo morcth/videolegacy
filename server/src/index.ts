@@ -4,6 +4,7 @@ import type { Server } from "node:http";
 import { loadConfig } from "./config.js";
 import { openDb } from "./db.js";
 import { createHttpServer } from "./http.js";
+import { checkRclone, createDrive } from "./drive.js";
 import { createPipeline, createPipelineWorker } from "./pipeline.js";
 
 const cfg = loadConfig(process.env);
@@ -14,10 +15,19 @@ mkdirSync(cfg.dataDir, { recursive: true });
 
 const db = openDb(cfg.dbPath, cfg.baseUrl);
 
-// The pipeline (Task 9): until Tasks 10/11 wire the real ones, the drive
-// boundary is the honest not-wired default (takes fail, never fake saved)
-// and notify logs. The worker's 5 s poll backstops the finish hook below.
-const pipeline = createPipeline({ db, dataDir: cfg.dataDir });
+// The real Drive wiring (Task 10): rclone copy/verify/link + the local
+// mirror under <dataDir>/mirror. Notify stays the logging default until
+// Task 11. A missing rclone binary at boot is a plain-language event (the
+// server still starts; uploads fail honestly and the retry queue holds them).
+const rcloneStatus = checkRclone(cfg.rclonePath);
+if (!rcloneStatus.available) {
+  console.error(`videolegacy: ${rcloneStatus.message}`);
+}
+const pipeline = createPipeline({
+  db,
+  dataDir: cfg.dataDir,
+  drive: createDrive(cfg),
+});
 const worker = createPipelineWorker({ pipeline, db, intervalMs: 5_000 });
 
 const { publicServer, adminServer, ingest } = createHttpServer({

@@ -13,6 +13,10 @@ export interface Config {
   dbPath: string;
   /** Root for take files, mirror, and other on-disk state (env DATA_DIR). */
   dataDir: string;
+  /** rclone remote name for the Drive archive (env RCLONE_REMOTE). */
+  rcloneRemote: string;
+  /** Explicit rclone binary path; empty = PATH-first with dev fallback (env RCLONE_PATH). */
+  rclonePath: string;
   identity: {
     /** The once-per-device email-code wall, default on (env DEVICE_WALL). */
     deviceWall: boolean;
@@ -70,6 +74,8 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     baseUrl: strOr(env, "BASE_URL", "http://localhost:8080"),
     dbPath: strOr(env, "DB_PATH", "data/videolegacy.db"),
     dataDir: strOr(env, "DATA_DIR", "data"),
+    rcloneRemote: strOr(env, "RCLONE_REMOTE", "gdrive"),
+    rclonePath: strOr(env, "RCLONE_PATH", ""),
     identity: {
       deviceWall: boolOr(env.DEVICE_WALL, true),
     },

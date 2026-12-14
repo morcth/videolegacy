@@ -38,6 +38,28 @@ export const FFAPT_LD_LIBRARY_PATH = [
 /** The fontconfig conf that keeps Chromium's renderer from FATALing in SkFontMgr. */
 export const FFAPT_FONTCONFIG_FILE = `${FFAPT_ROOT}/fontconfig/fonts.conf`;
 
+/** Task 10's dev-host rclone fallback (scripts/e2e-env.sh installs it there). */
+export const RCLONE_DEV_FALLBACK = "/tmp/rclone/rclone";
+
+/**
+ * Resolve the rclone binary PATH-first (Task 13's image ships it), then the
+ * dev-host /tmp/rclone/rclone fallback. Mirrors the server's resolution.
+ *
+ * @returns {string}
+ */
+export function rcloneBinary() {
+  const onPath = spawnSync("rclone", ["version"], { stdio: "ignore" });
+  if (onPath.error === undefined) {
+    return "rclone";
+  }
+  if (existsSync(RCLONE_DEV_FALLBACK)) {
+    return RCLONE_DEV_FALLBACK;
+  }
+  throw new Error(
+    "no rclone: not on PATH and no /tmp/rclone/rclone — run scripts/e2e-env.sh to re-create the dev-host environment",
+  );
+}
+
 /** Is the dev-host extraction present right now? */
 export function ffaptPresent() {
   return existsSync(FFAPT_BIN);

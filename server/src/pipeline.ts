@@ -19,28 +19,23 @@
  *  - `notify` — arrival/failure email. The default logs and succeeds
  *    (emails are side effects; there is no success to fake).
  */
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Db, Person, TakeRow } from "./db.js";
+import { remotePathFor, type Drive } from "./drive.js";
+import {
+  NO_FFMPEG_HINT,
+  isRemuxShaped,
+  mediaSpawnEnv,
+  probe,
+  probeDurationSeconds,
+  type Probe,
+} from "./media.js";
 
-/** What ffprobe says about a take file — the server's only truth (spec §6.3). */
-export interface Probe {
-  container: "mp4" | "webm" | "other";
-  vcodec: string;
-  acodec: string;
-}
-
-/** The Drive boundary (Task 10 wires the real rclone implementation). */
-export interface Drive {
-  /** Copy a local file to Drive verbatim. Rejects on failure. */
-  copyToDrive(local: string, remote: string): Promise<void>;
-  /** Verify the remote copy matches the local file (size + MD5). */
-  verifyRemote(local: string, remote: string): Promise<boolean>;
-  /** Create/retrieve the anyone-with-link reader URL for a remote path. */
-  shareLink(remote: string): Promise<string>;
-}
+export { remotePathFor, type Drive } from "./drive.js";
+export { isRemuxShaped, mediaSpawnEnv, probe, type Probe } from "./media.js";
 
 /** The notify boundary (Task 11 wires the real Brevo mailer). */
 export interface Notify {
@@ -71,6 +66,8 @@ export interface PipelineDeps {
   notify?: Notify;
   /** Pipeline log lines; defaults to console.log. Tests collect. */
   log?: (msg: string) => void;
+  /** ffmpeg duration-cap watchdog override (tests use a small value); default FFMPEG_WATCHDOG_MS. */
+  ffmpegWatchdogMs?: number;
 }
 
 export interface PipelineWorker {
@@ -83,151 +80,8 @@ export interface PipelineWorker {
 }
 
 // ---------------------------------------------------------------------------
-// ffmpeg/ffprobe resolution: system PATH first (Task 13's image ships real
-// ffmpeg), then the dev host's user-level extraction at /tmp/ffapt (the
-// e2e/dev-host-env.mjs + scripts/e2e-env.sh recipe — does not survive
-// container restarts; re-run the script). On a normal host the fallback
-// never engages: the PATH probe succeeds and process.env is returned as-is.
-// ---------------------------------------------------------------------------
-
-const FFAPT_BIN_DIR = "/tmp/ffapt/extract/usr/bin";
-const FFAPT_LD_LIBRARY_PATH = [
-  "/tmp/ffapt/extract/usr/lib/x86_64-linux-gnu",
-  "/tmp/ffapt/extract/usr/lib/x86_64-linux-gnu/blas",
-  "/tmp/ffapt/extract/usr/lib/x86_64-linux-gnu/atlas",
-  "/tmp/ffapt/extract/usr/lib/x86_64-linux-gnu/pulseaudio",
-  "/tmp/ffapt/extract/usr/lib",
-  "/tmp/ffapt/extract/lib/x86_64-linux-gnu",
-  "/tmp/ffapt/extract/lib64",
-].join(":");
-
-let cachedMediaEnv: NodeJS.ProcessEnv | undefined;
-
-/**
- * The env to spawn ffmpeg/ffprobe children with: `process.env` unchanged
- * when ffmpeg is on PATH; PATH + LD_LIBRARY_PATH augmented to reach the
- * dev-host extraction when it is not. Cached after the first resolution.
- */
-export function mediaSpawnEnv(): NodeJS.ProcessEnv {
-  if (cachedMediaEnv === undefined) {
-    cachedMediaEnv = resolveMediaEnv();
-  }
-  return cachedMediaEnv;
-}
-
-function resolveMediaEnv(): NodeJS.ProcessEnv {
-  const probe = spawnSync("ffmpeg", ["-version"], { encoding: "utf8" });
-  if (probe.error === undefined) {
-    return process.env; // found on PATH — production's path
-  }
-  if (existsSync(join(FFAPT_BIN_DIR, "ffmpeg"))) {
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    env.PATH = `${FFAPT_BIN_DIR}:${process.env.PATH ?? ""}`;
-    env.LD_LIBRARY_PATH = [FFAPT_LD_LIBRARY_PATH, process.env.LD_LIBRARY_PATH]
-      .filter((p) => p !== undefined && p !== "")
-      .join(":");
-    return env;
-  }
-  return process.env; // the spawn will fail; probe surfaces the recovery hint
-}
-
-const NO_FFMPEG_HINT =
-  "no ffmpeg/ffprobe: not on PATH and no /tmp/ffapt extraction — " +
-  "run scripts/e2e-env.sh on the dev host, or use the Task 13 Docker image";
-
-// ---------------------------------------------------------------------------
-// probe — ffprobe is the server's only truth about a take's bytes.
-// ---------------------------------------------------------------------------
-
-interface FfprobeStream {
-  codec_name?: string;
-  codec_type?: string;
-}
-
-interface FfprobeJson {
-  format?: { format_name?: string; duration?: string };
-  streams?: FfprobeStream[];
-}
-
-/** Run ffprobe and return its JSON, or throw with the failure's stderr. */
-async function runFfprobeJson(args: string[]): Promise<FfprobeJson> {
-  return new Promise<FfprobeJson>((resolve, reject) => {
-    const child = spawn("ffprobe", args, { env: mediaSpawnEnv(), stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString("utf8");
-    });
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString("utf8");
-    });
-    child.on("error", (err) => {
-      reject(new Error(`${NO_FFMPEG_HINT} (ffprobe spawn: ${err.message})`));
-    });
-    child.on("close", (code) => {
-      if (code !== 0) {
-        reject(new Error(`ffprobe exited ${code ?? "on signal"}: ${stderr.trim()}`));
-        return;
-      }
-      try {
-        resolve(JSON.parse(stdout) as FfprobeJson);
-      } catch {
-        reject(new Error(`ffprobe produced unparseable output: ${stdout.slice(0, 200)}`));
-      }
-    });
-  });
-}
-
-/** The take file's container and codecs, per ffprobe — the branch truth. */
-export async function probe(file: string): Promise<Probe> {
-  const json = await runFfprobeJson([
-    "-v", "error",
-    "-show_entries", "format=format_name:stream=codec_name,codec_type",
-    "-of", "json",
-    file,
-  ]);
-  const formatName = json.format?.format_name ?? "";
-  let container: Probe["container"] = "other";
-  if (formatName.includes("webm") || formatName.includes("matroska")) {
-    container = "webm";
-  } else if (formatName.includes("mp4") || formatName.includes("mov") || formatName.includes("m4a")) {
-    container = "mp4";
-  }
-  const streams = json.streams ?? [];
-  const video = streams.find((s) => s.codec_type === "video");
-  const audio = streams.find((s) => s.codec_type === "audio");
-  return {
-    container,
-    vcodec: video?.codec_name ?? "",
-    acodec: audio?.codec_name ?? "",
-  };
-}
-
-/** The file's duration in seconds, or null when ffprobe cannot know it. */
-async function probeDurationSeconds(file: string): Promise<number | null> {
-  const json = await runFfprobeJson(["-v", "error", "-show_entries", "format=duration", "-of", "json", file]);
-  const raw = json.format?.duration;
-  const n = raw === undefined ? NaN : Number(raw);
-  return Number.isFinite(n) && n > 0 ? n : null;
-}
-
-// ---------------------------------------------------------------------------
 // buildNormalizeArgs — the pinned pure function (the plan's exact contract).
 // ---------------------------------------------------------------------------
-
-/**
- * The remux-vs-transcode branch: only a take that is ALREADY the archive
- * format remuxes — MP4-family container, AAC audio, and video that is
- * h264 (video takes) or absent (voice takes). Everything else transcodes,
- * whatever its container: the pilot's VP9+Opus-in-MP4 take must transcode
- * or the archive is unplayable on iOS Safari.
- */
-export function isRemuxShaped(kind: "video" | "voice", p: Probe): boolean {
-  if (p.container !== "mp4" || p.acodec !== "aac") {
-    return false;
-  }
-  return kind === "voice" ? p.vcodec === "" : p.vcodec === "h264";
-}
 
 /**
  * The ffmpeg args that turn a take into the universal archive file:
@@ -261,78 +115,101 @@ export function buildNormalizeArgs(
 }
 
 /**
+ * Bounded ffmpeg watchdog (Task 10 carry-forward: a never-settling ffmpeg
+ * would block the global serialization chain forever). 30 minutes allows
+ * the worst-case 60-minute WebM transcode (~20–30 min at 2 capped
+ * threads) while bounding any hang; a kill is recorded as `stuck-normalize`
+ * and follows spec §6.4's normalize-failure path (original already archived;
+ * saved-with-original; failure email) so the chain is released.
+ */
+export const FFMPEG_WATCHDOG_MS = 30 * 60_000;
+
+/** Stuck-take re-poll threshold: in-progress takes older than this are re-driven. */
+export const STUCK_PIPELINE_MS = 15 * 60_000;
+
+/** Failed-upload / failed-share retry cadence (spec §6.7 retry queue). */
+export const RETRY_FAILED_AFTER_MS = 15 * 60_000;
+
+export class FfmpegWatchdogError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "FfmpegWatchdogError";
+  }
+}
+
+/**
  * Run ffmpeg under laptop politeness (spec §6.8): nice 19 + idle-class IO
  * + the args above own their own thread cap. stdin is ignored, so a
  * blocked output path makes ffmpeg exit ("Not overwriting") rather than
- * hang. Non-zero exit rejects with the stderr tail.
+ * hang. Non-zero exit rejects with the stderr tail. The duration-cap
+ * watchdog runs the child in its own process group so a timeout kills the
+ * whole nice → ionice → ffmpeg tree (SIGTERM, then SIGKILL after 5 s)
+ * and rejects with FfmpegWatchdogError.
  */
-function runFfmpeg(args: string[]): Promise<void> {
+function runFfmpeg(args: string[], watchdogMs: number = FFMPEG_WATCHDOG_MS): Promise<void> {
   return new Promise<void>((resolve, reject) => {
-    const child = spawn("nice", ["-n", "19", "ionice", "-c", "3", "ffmpeg", ...args], {
+    // -y makes a retry (the §6.7 retry queue re-runs the pipeline) overwrite
+    // a previous derived file safely; the verbatim original is never touched.
+    const child = spawn("nice", ["-n", "19", "ionice", "-c", "3", "ffmpeg", "-y", ...args], {
       env: mediaSpawnEnv(),
       stdio: ["ignore", "ignore", "pipe"],
+      detached: true,
     });
     let stderr = "";
+    let settled = false;
+    let watchdog: NodeJS.Timeout | undefined;
+    let escalation: NodeJS.Timeout | undefined;
+    const clearTimers = (): void => {
+      if (watchdog !== undefined) clearTimeout(watchdog);
+      if (escalation !== undefined) clearTimeout(escalation);
+    };
+    const killTree = (signal: NodeJS.Signals): void => {
+      if (child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, signal);
+        } catch {
+          // group already gone
+        }
+      }
+      try {
+        child.kill(signal);
+      } catch {
+        // already gone
+      }
+    };
     child.stderr.on("data", (chunk: Buffer) => {
       stderr += chunk.toString("utf8");
     });
     child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
       reject(new Error(`${NO_FFMPEG_HINT} (ffmpeg spawn: ${err.message})`));
     });
     child.on("close", (code) => {
+      clearTimers();
+      if (settled) return;
+      settled = true;
       if (code !== 0) {
         reject(new Error(`ffmpeg exited ${code ?? "on signal"}: ${stderr.trim().slice(-400)}`));
         return;
       }
       resolve();
     });
+    if (Number.isFinite(watchdogMs) && watchdogMs > 0) {
+      watchdog = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        if (watchdog !== undefined) clearTimeout(watchdog);
+        killTree("SIGTERM");
+        escalation = setTimeout(() => {
+          killTree("SIGKILL");
+        }, 5_000);
+        escalation.unref();
+        reject(new FfmpegWatchdogError(`ffmpeg watchdog killed normalize after ${watchdogMs} ms`));
+      }, watchdogMs);
+    }
   });
-}
-
-// ---------------------------------------------------------------------------
-// The Drive layout (spec §6.5) — pure, so Task 10's reconcile can adopt it.
-// ---------------------------------------------------------------------------
-
-function driveStamp(startedAtIso: string): string {
-  // "2026-12-13T14:20:33.000Z" → "2026-12-13 1420" (the spec §6.5 name shape)
-  return `${startedAtIso.slice(0, 10)} ${startedAtIso.slice(11, 13)}${startedAtIso.slice(14, 16)}`;
-}
-
-/** The original file's extension, from its probe (the take file has none). */
-function originalExtension(p: Probe, kind: "video" | "voice"): string {
-  if (p.container === "webm") {
-    return "webm";
-  }
-  if (p.container === "mp4") {
-    return kind === "voice" ? "m4a" : "mp4";
-  }
-  return "bin";
-}
-
-/**
- * The remote path for one variant of a take (spec §6.5's layout):
- * `Family Stories/<Person>/<YYYY>/<YYYY-MM-DD HHmm> — <video|voice>.<ext>`,
- * with `originals/` holding ONLY takes that actually needed a re-encode —
- * where capture already produced the archive format, the original IS the
- * take file itself (never a second identical copy). The stamp is the
- * take's start time in UTC (started_at is UTC); name-collision handling
- * (`-2` suffix) is Task 10's, per the plan.
- */
-export function remotePathFor(
-  person: Person,
-  take: TakeRow,
-  variant: "archive" | "original" | "sidecar",
-  p: Probe,
-): string {
-  const kind = take.kind === "voice" ? "voice" : "video";
-  const stamp = driveStamp(take.started_at);
-  const year = stamp.slice(0, 4);
-  const reencoded = !isRemuxShaped(kind, p);
-  if (variant === "original" && reencoded) {
-    return `Family Stories/${person.name}/${year}/originals/${stamp} — ${kind}.${originalExtension(p, kind)}`;
-  }
-  const ext = variant === "sidecar" ? "json" : kind === "voice" ? "m4a" : "mp4";
-  return `Family Stories/${person.name}/${year}/${stamp} — ${kind}.${ext}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -385,6 +262,7 @@ export function createPipeline(deps: PipelineDeps): Pipeline {
   const drive = deps.drive ?? notWiredDrive(log);
   const notify = deps.notify ?? notWiredNotify(log);
   const takesDir = join(deps.dataDir, "takes");
+  const ffmpegWatchdogMs = deps.ffmpegWatchdogMs ?? FFMPEG_WATCHDOG_MS;
 
   // Single-flight per take (the in-memory guard; the DB claim is the
   // durable one) + one global serialization chain: takes process one at
@@ -420,6 +298,9 @@ export function createPipeline(deps: PipelineDeps): Pipeline {
       return;
     }
     const kind: "video" | "voice" = take.kind === "voice" ? "voice" : "video";
+    // Same-person/same-minute collision slot (plan-assigned `-2` suffix),
+    // deterministic across retries and shared by archive/original/sidecar.
+    const collision = db.driveCollisionIndex(take);
     const originalPath = join(takesDir, takeId);
     const originalStat = statSync(originalPath, { throwIfNoEntry: false });
 
@@ -454,7 +335,7 @@ export function createPipeline(deps: PipelineDeps): Pipeline {
     // any re-encode runs. For MP4-native takes the original is the take
     // file itself (the archive path); for re-encoded takes it waits in
     // originals/ while the derived becomes the archive.
-    const originalRemote = remotePathFor(person, take, "original", p);
+    const originalRemote = remotePathFor(person, take, "original", p, collision);
     try {
       await drive.copyToDrive(originalPath, originalRemote);
       if (!(await drive.verifyRemote(originalPath, originalRemote))) {
@@ -469,30 +350,33 @@ export function createPipeline(deps: PipelineDeps): Pipeline {
     db.setTakeStatus(takeId, "normalizing");
     const derivedPath = `${originalPath}.${kind === "voice" ? "m4a" : "mp4"}`;
     try {
-      await runFfmpeg(buildNormalizeArgs(originalPath, derivedPath, kind, p));
+      await runFfmpeg(buildNormalizeArgs(originalPath, derivedPath, kind, p), ffmpegWatchdogMs);
     } catch (err) {
       // Transcode failure (spec §6.4): the original is already archived —
       // the take is still "saved" WITH the original standing as its media,
       // the failure is on the record, Josh gets the failure email (never
       // the arrival one), and retrying normalize later remains possible
-      // because nothing is ever deleted.
-      db.recordEvent(takeId, "failed-normalize", errText(err));
-      await completeSaved(take, person, p, originalRemote, derivedPath, {
+      // because nothing is ever deleted. A watchdog kill gets its own
+      // `stuck-normalize` event (and the same saved-with-original path, so
+      // the serialization chain is released and the archive is not lost).
+      const eventKind = err instanceof FfmpegWatchdogError ? "stuck-normalize" : "failed-normalize";
+      db.recordEvent(takeId, eventKind, errText(err));
+      await completeSaved(take, person, p, originalRemote, derivedPath, collision, {
         email: "failure",
-        reason: `failed-normalize: ${errText(err)}`,
+        reason: `${eventKind}: ${errText(err)}`,
       });
       return;
     }
 
     // Derived archive copy + share link + sidecar (normalizing → uploading).
     db.setTakeStatus(takeId, "uploading");
-    const archiveRemote = remotePathFor(person, take, "archive", p);
+    const archiveRemote = remotePathFor(person, take, "archive", p, collision);
     try {
       await drive.copyToDrive(derivedPath, archiveRemote);
       if (!(await drive.verifyRemote(derivedPath, archiveRemote))) {
         throw new Error(`verification failed for ${archiveRemote}`);
       }
-      await completeSaved(take, person, p, archiveRemote, derivedPath, { email: "arrival" });
+      await completeSaved(take, person, p, archiveRemote, derivedPath, collision, { email: "arrival" });
     } catch (err) {
       await failTake(take, person, "failed-upload", errText(err));
     }
@@ -513,6 +397,7 @@ export function createPipeline(deps: PipelineDeps): Pipeline {
     p: Probe,
     watchRemote: string,
     derivedPath: string,
+    collision: number,
     email: { email: "arrival" } | { email: "failure"; reason: string },
   ): Promise<void> {
     const originalPath = join(takesDir, take.id);
@@ -555,7 +440,7 @@ export function createPipeline(deps: PipelineDeps): Pipeline {
     }
     if (existsSync(sidecarPath)) {
       try {
-        await drive.copyToDrive(sidecarPath, remotePathFor(person, take, "sidecar", p));
+        await drive.copyToDrive(sidecarPath, remotePathFor(person, take, "sidecar", p, collision));
       } catch (err) {
         log(`pipeline: take ${take.id} sidecar upload failed: ${errText(err)}`);
         db.recordEvent(take.id, "failed-sidecar", errText(err));
@@ -589,15 +474,24 @@ export function createPipeline(deps: PipelineDeps): Pipeline {
     }
   }
 
-  /** The failed conclusion: terminal failed, the event, the failure email. */
+  /**
+   * The failed conclusion: terminal failed, the event, the failure email.
+   * The retry queue re-drives failed-upload/failed-share takes; a repeated
+   * failure of the same kind stays on the event log (digest-visible) but
+   * does not re-email Josh every retry cadence.
+   */
   async function failTake(
     take: TakeRow,
     person: Person,
     eventKind: string,
     detail: string,
   ): Promise<void> {
+    const alreadyReported = db.eventsForTake(take.id).some((e) => e.kind === eventKind);
     db.setTakeStatus(take.id, "failed");
     db.recordEvent(take.id, eventKind, detail);
+    if (alreadyReported) {
+      return;
+    }
     try {
       await notify.failureEmail(take, person, `${eventKind}: ${detail}`);
     } catch (err) {
@@ -618,10 +512,16 @@ export function createPipelineWorker(deps: {
   db: Db;
   /** Poll interval, default 5 s (the plan's number). */
   intervalMs?: number;
+  /** Stuck-take re-poll threshold (default STUCK_PIPELINE_MS). */
+  stuckAfterMs?: number;
+  /** Failed-upload/share retry cadence (default RETRY_FAILED_AFTER_MS). */
+  retryFailedAfterMs?: number;
   /** Worker error log; defaults to console.error. */
   log?: (msg: string) => void;
 }): PipelineWorker {
   const intervalMs = deps.intervalMs ?? 5_000;
+  const stuckAfterMs = deps.stuckAfterMs ?? STUCK_PIPELINE_MS;
+  const retryFailedAfterMs = deps.retryFailedAfterMs ?? RETRY_FAILED_AFTER_MS;
   const log = deps.log ?? console.error;
   let timer: NodeJS.Timeout | null = null;
 
@@ -639,6 +539,40 @@ export function createPipelineWorker(deps: {
    * worker must survive everything.
    */
   const tick = async (): Promise<void> => {
+    const now = Date.now();
+    // Task 10 carry-forwards (each contained so one store hiccup never
+    // blocks the finalizing pass):
+    //  1. crash-mid-pipeline: re-drive takes stuck in staged/normalizing/
+    //     uploading past the threshold (atomic claim + single-flight make
+    //     re-processing safe);
+    //  2. §6.7 retry queue: re-drive failed-upload / failed-share takes
+    //     after the cadence (repeated failures stay on the event log).
+    try {
+      const stuck = deps.db.requeueStuckTakes(new Date(now - stuckAfterMs).toISOString());
+      for (const take of stuck) {
+        try {
+          deps.db.recordEvent(take.id, "requeued-stuck", `was ${take.status}`);
+        } catch (err) {
+          log(`pipeline worker: requeued-stuck event failed for ${take.id}: ${errText(err)}`);
+        }
+      }
+    } catch (err) {
+      log(`pipeline worker: stuck-take requeue failed: ${errText(err)}`);
+    }
+    try {
+      const retried = deps.db.requeueRetryableFailedTakes(
+        new Date(now - retryFailedAfterMs).toISOString(),
+      );
+      for (const take of retried) {
+        try {
+          deps.db.recordEvent(take.id, "requeued-retry", `previous ${take.kind}`);
+        } catch (err) {
+          log(`pipeline worker: requeued-retry event failed for ${take.id}: ${errText(err)}`);
+        }
+      }
+    } catch (err) {
+      log(`pipeline worker: failed-take retry requeue failed: ${errText(err)}`);
+    }
     try {
       const pending = deps.db.listTakesByStatus("finalizing");
       for (const take of pending) {
