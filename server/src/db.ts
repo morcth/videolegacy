@@ -272,6 +272,33 @@ const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE tokens ADD COLUMN token_encrypted TEXT;
     `,
   },
+  {
+    id: 10,
+    name: "recovery_attempts_by_email_hash",
+    // Final-review fix (no-enumeration + lockout evasion): attempts and
+    // lockout live per normalized email hash for ALL addresses — known,
+    // unknown, and revoked — so the verdict sequence (bad ×5 → locked) is
+    // identical for an on-file and an off-roster address. Additive: the
+    // old per-person recovery_codes columns stay in place, unused for
+    // accounting now.
+    sql: `
+      CREATE TABLE recovery_attempts (
+        email_hash TEXT PRIMARY KEY,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        locked_until TEXT
+      );
+    `,
+  },
+  {
+    id: 11,
+    name: "take_device_descriptor",
+    // Final-review fix (spec §6.5): the sidecar's `device` field comes from
+    // a compact client descriptor sent with take creation. Additive column;
+    // old rows read NULL (sidecar writes device: null).
+    sql: `
+      ALTER TABLE takes ADD COLUMN device TEXT;
+    `,
+  },
 ];
 
 interface TokenRow {
@@ -308,6 +335,8 @@ export interface TakeRow {
   last_seen_at: string | null;
   /** Take length in ms from the finish call; null until known. */
   duration: number | null;
+  /** Compact client device descriptor (e.g. "Linux x86_64 · Chrome"), or null. */
+  device: string | null;
 }
 
 /**
@@ -333,6 +362,17 @@ export interface RecoveryRow {
   person_id: number;
   hash: string;
   expires_at: string;
+  attempts: number;
+  locked_until: string | null;
+}
+
+/**
+ * Per-email-hash attempt/lockout accounting (migration 10): the uniform
+ * sequence guard shared by known and unknown addresses. Holds only the
+ * sha256 of the normalized email — never the address itself.
+ */
+export interface RecoveryAttemptsRow {
+  email_hash: string;
   attempts: number;
   locked_until: string | null;
 }
@@ -414,8 +454,10 @@ interface Statements {
   getPersonByEmail: Database.Statement;
   upsertRecoveryCode: Database.Statement;
   getRecoveryCode: Database.Statement;
-  bumpRecoveryAttempts: Database.Statement;
-  setRecoveryLockout: Database.Statement;
+  getRecoveryAttempts: Database.Statement;
+  bumpRecoveryAttemptsByEmail: Database.Statement;
+  setRecoveryLockoutByEmail: Database.Statement;
+  resetRecoveryAttempts: Database.Statement;
   deleteRecoveryCode: Database.Statement;
   claimTakeForPipeline: Database.Statement;
   setTakeStatus: Database.Statement;
@@ -448,6 +490,11 @@ interface Statements {
   setPersonRevoked: Database.Statement;
   getTunable: Database.Statement;
   setTunable: Database.Statement;
+}
+
+/** Canonical email key for attempt accounting: trim + lowercase, sha256 hex. */
+function recoveryEmailHash(email: string): string {
+  return createHash("sha256").update(email.trim().toLowerCase()).digest("hex");
 }
 
 /** SQLite unique-constraint violation from better-sqlite3. */
@@ -535,26 +582,26 @@ export class Db {
         "SELECT 1 FROM tokens WHERE slug = ? AND active = 1 LIMIT 1",
       ),
       listTakesForPerson: this.db.prepare(`
-        SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url, last_seen_at, duration
+        SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url, last_seen_at, duration, device
         FROM takes
         WHERE person_id = ? AND status = 'saved' AND watch_url IS NOT NULL
         ORDER BY started_at DESC
       `),
       insertTake: this.db.prepare(
-        `INSERT INTO takes (id, person_id, kind, status, started_at, bytes, mime, watch_url, last_seen_at, duration)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO takes (id, person_id, kind, status, started_at, bytes, mime, watch_url, last_seen_at, duration, device)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ),
       getTake: this.db.prepare(
-        "SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url, last_seen_at, duration FROM takes WHERE id = ?",
+        "SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url, last_seen_at, duration, device FROM takes WHERE id = ?",
       ),
       listOpenTakes: this.db.prepare(`
-        SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url, last_seen_at, duration
+        SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url, last_seen_at, duration, device
         FROM takes
         WHERE status = 'open'
         ORDER BY started_at
       `),
       getOpenTakeForPerson: this.db.prepare(`
-        SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url, last_seen_at, duration
+        SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url, last_seen_at, duration, device
         FROM takes
         WHERE person_id = ? AND status = 'open'
         ORDER BY started_at DESC
@@ -600,17 +647,23 @@ export class Db {
         INSERT INTO recovery_codes (person_id, hash, expires_at) VALUES (?, ?, ?)
         ON CONFLICT(person_id) DO UPDATE SET
           hash = excluded.hash,
-          expires_at = excluded.expires_at,
-          attempts = 0
+          expires_at = excluded.expires_at
       `),
       getRecoveryCode: this.db.prepare(
         "SELECT person_id, hash, expires_at, attempts, locked_until FROM recovery_codes WHERE person_id = ?",
       ),
-      bumpRecoveryAttempts: this.db.prepare(
-        "UPDATE recovery_codes SET attempts = attempts + 1 WHERE person_id = ?",
+      getRecoveryAttempts: this.db.prepare(
+        "SELECT email_hash, attempts, locked_until FROM recovery_attempts WHERE email_hash = ?",
       ),
-      setRecoveryLockout: this.db.prepare(
-        "UPDATE recovery_codes SET locked_until = ? WHERE person_id = ?",
+      bumpRecoveryAttemptsByEmail: this.db.prepare(`
+        INSERT INTO recovery_attempts (email_hash, attempts) VALUES (?, 1)
+        ON CONFLICT(email_hash) DO UPDATE SET attempts = recovery_attempts.attempts + 1
+      `),
+      setRecoveryLockoutByEmail: this.db.prepare(
+        "UPDATE recovery_attempts SET locked_until = ? WHERE email_hash = ?",
+      ),
+      resetRecoveryAttempts: this.db.prepare(
+        "DELETE FROM recovery_attempts WHERE email_hash = ?",
       ),
       deleteRecoveryCode: this.db.prepare("DELETE FROM recovery_codes WHERE person_id = ?"),
       claimTakeForPipeline: this.db.prepare(
@@ -624,7 +677,7 @@ export class Db {
         "UPDATE takes SET duration = ? WHERE id = ? AND duration IS NULL",
       ),
       listTakesByStatus: this.db.prepare(`
-        SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url, last_seen_at, duration
+        SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url, last_seen_at, duration, device
         FROM takes
         WHERE status = ?
         ORDER BY started_at
@@ -715,7 +768,7 @@ export class Db {
         "UPDATE delete_requests SET status = 'handled', handled_at = ? WHERE id = ? AND status = 'open'",
       ),
       listAllTakes: this.db.prepare(`
-        SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url, last_seen_at, duration
+        SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url, last_seen_at, duration, device
         FROM takes
         ORDER BY started_at DESC, id DESC
       `),
@@ -930,6 +983,7 @@ export class Db {
     mime?: string | null;
     watchUrl?: string | null;
     duration?: number | null;
+    device?: string | null;
   }): TakeRow {
     this.stmt.insertTake.run(
       take.id,
@@ -942,6 +996,7 @@ export class Db {
       take.watchUrl ?? null,
       take.lastSeenAt,
       take.duration ?? null,
+      take.device ?? null,
     );
     const stored = this.getTake(take.id);
     if (stored === undefined) {
@@ -1171,6 +1226,58 @@ export class Db {
    * `finalizing`. Non-retryable failures (probe, empty, missing file) are
    * never touched.
    */
+  /**
+   * Saved takes whose most recent normalize-terminal event is a normalize
+   * failure (`failed-normalize`/`stuck-normalize`) older than the cutoff.
+   * Scoped to normalize-relevant terminal dispositions so an unrelated
+   * sidecar or share event cannot mask a failed transcode; `latest-terminal
+   * guard` excludes takes whose latest disposition is another failure or a
+   * successful retry.
+   */
+  listNormalizeRetryCandidates(cutoffIso: string): TakeRow[] {
+    const terminal = new Set([
+      "failed-probe",
+      "failed-normalize",
+      "stuck-normalize",
+      "empty-take",
+      "take-file-missing",
+      "failed-upload",
+      "failed-share",
+      "normalize-retry-succeeded",
+      "normalize-retries-exhausted",
+    ]);
+    return this.listTakesByStatus("saved").filter((take) => {
+      let latest: EventRow | undefined;
+      for (const event of this.eventsForTake(take.id)) {
+        if (terminal.has(event.kind)) latest = event;
+      }
+      if (latest === undefined) return false;
+      if (latest.kind !== "failed-normalize" && latest.kind !== "stuck-normalize") return false;
+      return latest.at < cutoffIso;
+    });
+  }
+
+  /**
+   * Saved takes whose most recent sidecar-disposition event is
+   * `failed-sidecar` older than the cutoff (latest-terminal guard: a
+   * repaired/exhausted marker supersedes an older failure).
+   */
+  listSidecarRetryCandidates(cutoffIso: string): TakeRow[] {
+    const terminal = new Set([
+      "failed-sidecar",
+      "sidecar-repaired",
+      "sidecar-retries-exhausted",
+    ]);
+    return this.listTakesByStatus("saved").filter((take) => {
+      let latest: EventRow | undefined;
+      for (const event of this.eventsForTake(take.id)) {
+        if (terminal.has(event.kind)) latest = event;
+      }
+      if (latest === undefined || latest.kind !== "failed-sidecar") return false;
+      return latest.at < cutoffIso;
+    });
+  }
+
   requeueRetryableFailedTakes(cutoffIso: string): Array<{ id: string; kind: string }> {
     const failed = this.listTakesByStatus("failed");
     const requeued: Array<{ id: string; kind: string }> = [];
@@ -1333,7 +1440,7 @@ export class Db {
     this.stmt.clearDevices.run(personId);
   }
 
-  /** Store (or replace) the person's one outstanding recovery code. Keeps any lockout. */
+  /** Store (or replace) the person's one outstanding recovery code. Attempts/lockout live per email hash. */
   upsertRecoveryCode(personId: number, hash: string, expiresAtIso: string): void {
     this.stmt.upsertRecoveryCode.run(personId, hash, expiresAtIso);
   }
@@ -1343,15 +1450,33 @@ export class Db {
     return this.stmt.getRecoveryCode.get(personId) as RecoveryRow | undefined;
   }
 
-  /** Count one more wrong code attempt; returns the new attempt count. */
-  bumpRecoveryAttempts(personId: number): number {
-    this.stmt.bumpRecoveryAttempts.run(personId);
-    return (this.stmt.getRecoveryCode.get(personId) as RecoveryRow | undefined)?.attempts ?? 0;
+  /**
+   * The per-email-hash attempt/lockout row (same key for known and unknown
+   * addresses). The hash is sha256 of the trimmed, lowercased email — the
+   * same normalization the case-insensitive people lookup uses.
+   */
+  getRecoveryAttemptsForEmail(email: string): RecoveryAttemptsRow | undefined {
+    return this.stmt.getRecoveryAttempts.get(recoveryEmailHash(email)) as
+      | RecoveryAttemptsRow
+      | undefined;
   }
 
-  /** Set (or clear, with null) the person's recovery lockout deadline. */
-  setRecoveryLockout(personId: number, lockedUntilIso: string | null): void {
-    this.stmt.setRecoveryLockout.run(lockedUntilIso, personId);
+  /** Count one more wrong code attempt for this email hash; returns the new count. */
+  bumpRecoveryAttemptsForEmail(email: string): number {
+    const hash = recoveryEmailHash(email);
+    this.stmt.bumpRecoveryAttemptsByEmail.run(hash);
+    const row = this.stmt.getRecoveryAttempts.get(hash) as RecoveryAttemptsRow | undefined;
+    return row?.attempts ?? 0;
+  }
+
+  /** Set (or clear, with null) this email hash's lockout deadline. */
+  setRecoveryLockoutForEmail(email: string, lockedUntilIso: string | null): void {
+    this.stmt.setRecoveryLockoutByEmail.run(lockedUntilIso, recoveryEmailHash(email));
+  }
+
+  /** Reset (delete) this email hash's attempt/lockout state (success or lockout expiry). */
+  resetRecoveryAttemptsForEmail(email: string): void {
+    this.stmt.resetRecoveryAttempts.run(recoveryEmailHash(email));
   }
 
   /** Drop the person's outstanding code — one-time use on success. */

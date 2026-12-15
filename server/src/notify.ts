@@ -37,6 +37,51 @@ export const BACKUP_LAST_DAY_KEY = "backup:last-day";
 export const BACKUP_FAILED_LAST_DAY_KEY = "backup-failed:last-day";
 export const RECONCILE_LAST_DAY_KEY = "mirror-reconcile:last-day";
 export const RECONCILE_FAILED_LAST_DAY_KEY = "mirror-reconcile-failed:last-day";
+/** Day marker for the boot rclone-missing system event (same pattern as backup-failed). */
+export const RCLONE_MISSING_LAST_DAY_KEY = "rclone-missing:last-day";
+/** Day marker for the weekly tick's unconfigured-mail skip log (once per day, not per minute). */
+export const DIGEST_SKIP_LOG_DAY_KEY = "digest-skip-log:last-day";
+
+/** Record a boot rclone-missing incident at most once per local day. */
+export function recordRcloneMissingOnce(
+  db: Db,
+  day: string,
+  detail: string | null,
+  atIso: string,
+): void {
+  if (db.getSystemState(RCLONE_MISSING_LAST_DAY_KEY) === day) {
+    return;
+  }
+  db.recordSystemEvent("rclone-missing", detail, atIso);
+  db.setSystemState(RCLONE_MISSING_LAST_DAY_KEY, day);
+}
+
+/**
+ * Log the weekly tick's unconfigured-mail skip at most once per local day
+ * (the timer re-fires each minute; the skip line must not flood the log).
+ * Only the log is deduped — the digest marker stays unset, so a later
+ * configured tick still sends.
+ */
+export function noteDigestUnconfiguredOnce(
+  db: Db,
+  day: string,
+  log: (line: string) => void,
+): void {
+  if (db.getSystemState(DIGEST_SKIP_LOG_DAY_KEY) === day) {
+    return;
+  }
+  log("notify: digest mail not configured — skipped (will retry when configured)");
+  db.setSystemState(DIGEST_SKIP_LOG_DAY_KEY, day);
+}
+
+/** Whether the digest has the SMTP fields it needs (host, sender, recipient). */
+export function isDigestConfigured(cfg: Config): boolean {
+  return (
+    cfg.smtp.host.trim() !== "" &&
+    cfg.smtp.from.trim() !== "" &&
+    cfg.smtp.to.trim() !== ""
+  );
+}
 
 /**
  * Record a reconcile failure at most once per local day (the 60 s timer
@@ -119,7 +164,15 @@ export interface SmtpTransportOptions {
   port: number;
   secure: boolean;
   auth?: { user: string; pass: string };
+  /** Connection establishment bound (DNS + connect + TLS) in ms. */
+  connectionTimeout: number;
+  /** Socket inactivity bound in ms (bounds the awaited arrival/failure mail). */
+  socketTimeout: number;
 }
+
+/** Stated SMTP bounds: connection ≤10 s, socket inactivity ≤30 s. */
+export const SMTP_CONNECTION_TIMEOUT_MS = 10_000;
+export const SMTP_SOCKET_TIMEOUT_MS = 30_000;
 
 export interface MailTransport {
   sendMail(message: {
@@ -137,6 +190,8 @@ function defaultTransportFactory(options: SmtpTransportOptions): MailTransport {
     host: options.host,
     port: options.port,
     secure: options.secure,
+    connectionTimeout: options.connectionTimeout,
+    socketTimeout: options.socketTimeout,
     ...(options.auth === undefined ? {} : { auth: options.auth }),
   });
   return {
@@ -167,6 +222,8 @@ export function createMailer(cfg: Config, makeTransport: TransportFactory = defa
     host,
     port: cfg.smtp.port,
     secure: cfg.smtp.port === 465,
+    connectionTimeout: SMTP_CONNECTION_TIMEOUT_MS,
+    socketTimeout: SMTP_SOCKET_TIMEOUT_MS,
     ...(cfg.smtp.user !== "" || cfg.smtp.pass !== ""
       ? { auth: { user: cfg.smtp.user, pass: cfg.smtp.pass } }
       : {}),
@@ -193,7 +250,11 @@ export interface FetchInit {
   method?: string;
   headers?: Record<string, string>;
   body?: string;
+  signal?: AbortSignal;
 }
+
+/** Telegram ping bound (one HTTP call; the confirmation never waits on it anyway). */
+export const TELEGRAM_TIMEOUT_MS = 10_000;
 
 export type FetchLike = (
   url: string,
@@ -213,6 +274,8 @@ export interface NotifyDeps {
   mailer?: Mailer;
   /** Injectable fetch for pingTelegram (the only fetch in this module). */
   fetch?: FetchLike;
+  /** Telegram ping timeout override (tests use a short value); default TELEGRAM_TIMEOUT_MS. */
+  telegramTimeoutMs?: number;
   /** Injectable rclone runner for backupNightly; defaults to drive.rclone. */
   rclone?: (args: string[]) => Promise<string>;
   /** Root for mirror/takes/DB measurement; defaults to cfg.dataDir. */
@@ -220,6 +283,11 @@ export interface NotifyDeps {
   /** Log sink; defaults to console.log. */
   log?: (line: string) => void;
 }
+
+/** Honest outcome of one digest send attempt (admin resend reports it verbatim). */
+export type DigestSendResult =
+  | { sent: true }
+  | { sent: false; reason: "already-sent-today" | "not-configured" | "in-flight" };
 
 /** The pipeline's Notify boundary is satisfied by this object (Tasks 9/11). */
 export interface Notify {
@@ -229,8 +297,8 @@ export interface Notify {
   failureEmail(take: TakeRow, person: Person, reason: string): Promise<void>;
   /** Arrival email with the explicit new-device flag. */
   sendArrivalEmail(take: TakeRow, person: Person, deviceSeen: "new" | "known"): Promise<void>;
-  /** Monday 08:00 local digest; idempotent per local day; marks itself sent. */
-  sendDigest(): Promise<void>;
+  /** Monday 08:00 local digest; idempotent per local day; marks itself sent. Force bypasses today's marker. */
+  sendDigest(opts?: { force?: boolean }): Promise<DigestSendResult>;
   /** Telegram bot API ping — the delete-request mechanism (no Task 11 caller). */
   pingTelegram(text: string): Promise<void>;
   /** Nightly SQLite .backup + event log → Family Stories/_system/; once per local day. */
@@ -304,6 +372,7 @@ export function createNotify(deps: NotifyDeps): Notify {
     deps.fetch ??
     ((url, init) => globalThis.fetch(url, init as RequestInit | undefined));
   const runRclone = deps.rclone ?? rclone;
+  const telegramTimeoutMs = deps.telegramTimeoutMs ?? TELEGRAM_TIMEOUT_MS;
   const dataDir = deps.dataDir ?? cfg.dataDir;
   const log = deps.log ?? console.log;
 
@@ -397,7 +466,7 @@ export function createNotify(deps: NotifyDeps): Notify {
     return now - lastMs > ANNUAL_REMINDER_THRESHOLD_MS;
   }
 
-  function buildDigest(now: number): string {
+  function buildDigest(now: number, reminderDue: boolean): string {
     const weekStart = now - DIGEST_WINDOW_MS;
     const sinceIso = new Date(weekStart).toISOString();
     const lines: string[] = [`Family Stories — weekly digest — ${localDayKey(now)}`, ""];
@@ -529,22 +598,18 @@ export function createNotify(deps: NotifyDeps): Notify {
     const systemIncidents = systemEvents.filter(
       (e) => e.kind !== "code-sent" && e.kind !== "code-completed",
     );
-    const tunnelIncidents = systemIncidents.filter((e) => e.kind.startsWith("tunnel"));
-    const otherSystemIncidents = systemIncidents.filter((e) => !e.kind.startsWith("tunnel"));
     const systemIncidentCounts = new Map<string, number>();
-    for (const event of otherSystemIncidents) {
+    for (const event of systemIncidents) {
       systemIncidentCounts.set(event.kind, (systemIncidentCounts.get(event.kind) ?? 0) + 1);
     }
     for (const [kind, count] of systemIncidentCounts) {
       lines.push(`    system ${kind}: ${count}`);
     }
-    if (tunnelIncidents.length === 0) {
-      lines.push("    tunnel: none recorded");
-    } else {
-      lines.push(`    tunnel: ${tunnelIncidents.length} recorded`);
-    }
+    // Honest relabel: no in-app event kind produces tunnel incidents — the
+    // tunnel is watched by the external uptime monitor (spec §6.6/§6.9).
+    lines.push("    tunnel: external monitor — not recorded in-app");
 
-    if (annualReminderDue(now)) {
+    if (reminderDue) {
       lines.push(
         "",
         "Archive-account sign-in reminder: sign into the archive account and use Drive for a few minutes this week.",
@@ -553,10 +618,10 @@ export function createNotify(deps: NotifyDeps): Notify {
     return lines.join("\n");
   }
 
-  async function sendDigest(): Promise<void> {
+  async function sendDigest(opts: { force?: boolean } = {}): Promise<DigestSendResult> {
     if (digestSending) {
       log("notify: digest send already in flight — skipped");
-      return;
+      return { sent: false, reason: "in-flight" };
     }
     digestSending = true;
     try {
@@ -566,22 +631,25 @@ export function createNotify(deps: NotifyDeps): Notify {
       // touching any marker, so a later configured call still sends.
       if (!mailer.configured || cfg.smtp.to.trim() === "") {
         log("notify: digest mail not configured — skipped");
-        return;
+        return { sent: false, reason: "not-configured" };
       }
-      if (digestSentOn(db, now)) {
+      if (!opts.force && digestSentOn(db, now)) {
         log("notify: digest already sent today — skipped");
-        return;
+        return { sent: false, reason: "already-sent-today" };
       }
-      const text = buildDigest(now);
+      // Read the reminder decision ONCE and pass it to the builder so the
+      // marker is set only when the reminder line was actually included.
+      const reminderIncluded = annualReminderDue(now);
+      const text = buildDigest(now, reminderIncluded);
       const subject = `Family Stories — weekly digest — ${localDayKey(now)}`;
       const sent = await deliver(cfg.smtp.to, subject, text);
-      if (!sent) return;
+      if (!sent) return { sent: false, reason: "not-configured" };
       const nowIso = new Date(now).toISOString();
-      const reminderIncluded = annualReminderDue(now);
       db.setSystemState(DIGEST_LAST_SENT_KEY, nowIso);
       if (reminderIncluded) {
         db.setSystemState(ANNUAL_REMINDER_LAST_SENT_KEY, nowIso);
       }
+      return { sent: true };
     } finally {
       digestSending = false;
     }
@@ -598,6 +666,7 @@ export function createNotify(deps: NotifyDeps): Notify {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ chat_id: chatId, text }),
+      signal: AbortSignal.timeout(telegramTimeoutMs),
     });
     if (!res.ok) {
       throw new Error(`telegram sendMessage failed (${res.status})`);

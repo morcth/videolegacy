@@ -76,38 +76,60 @@ Spec: `docs/superpowers/specs/2026-12-13-videolegacy-design.md` (§6.5,
     shipped in a Docker build context. `.env` and `deploy/.env` are
     ignored by both as well.
 
-### Ingress trust ruling — final disposition (v1)
+### Ingress trust ruling — final disposition (v1, amended by final review)
 
-**Decision: the shared per-IP rate bucket behind the tunnel is ACCEPTED
-for v1.** The limiter keys on the socket's remote address
+**Decision: take-scoped routes get their own bucket; the remaining shared
+per-IP bucket is accepted only for the genuinely low-rate tokenless
+surface.** The limiter keys on the socket's remote address
 (`server/src/http.ts` `clientIp`). Behind the compose Cloudflare tunnel
 every visitor arrives from the cloudflared container's compose IP, so:
 
-- Requests whose token resolves to a person are keyed
-  `token|<sha256(token)>|<tunnel-ip>` — each person's live link gets its
-  own 60 req/min bucket; one relative's tab cannot starve another.
-- **Tokenless** routes share ONE 60 req/min bucket for the whole family:
-  the recording page's statics (`/recorder.js`, `/upload-queue.js`),
-  unknown/dead-token scans, `/api/recover/*` (recovery start/check), and
-  the take-id-bearer routes (chunk PUTs, heartbeats, status, finish,
-  delete-request).
-- Why acceptable: daily caps are per-person (20 takes/day, 2 GiB/day),
-  normal recorder traffic is only a few requests/minute (batched chunks
-  + 15 s heartbeats), and the upload queue's 429/backoff self-throttle
-  absorbs chunk-POST pressure mechanically (backoff 1→2→5→10→30 s grows
-  batches until throughput sits below the limit — no bytes lost).
+- **Take-scoped routes** (`/api/takes/:id` status and
+  `/chunk|heartbeat|finish|delete-request`) are keyed
+  `take|<takeId>|<tunnel-ip>` — the take id is token-grade unguessable —
+  giving each recorder its own 60 req/min bucket. One relative's continuous
+  drain can never consume another's or the family's shared bucket.
+- A page token that resolves to a person keeps its own
+  `token|<sha256(token)>|<tunnel-ip>` 60 req/min bucket.
+- The **remaining tokenless surface** shares one `ip|<tunnel-ip>`
+  60 req/min bucket: pages/statics (`/r/:token` HTML, `/recorder.js`,
+  `/upload-queue.js`), unknown/dead-token scans, `POST /api/takes` (its
+  token is in the JSON body, so the limiter sees no token), and
+  `/api/recover/start` + `/api/recover/check`. That surface is genuinely
+  low-rate (one page load + one create per take + recovery attempts).
+- **Client cadence (final-review fix):** the upload queue now assembles
+  chunks and posts at most every **~3 s or ~1 MiB**, whichever comes
+  first (`web/upload-queue.js`: `BATCH_INTERVAL_MS = 3000`,
+  `BATCH_BYTES = 1048576`), with `flush()`/pagehide draining everything
+  immediately. One recorder therefore sends ≈ 20 chunk POSTs + 4
+  heartbeats/min against its 60/min per-take bucket, with comfortable
+  headroom; backpressure/backoff (1→2→5→10→30 s) is unchanged and still
+  self-throttles a transient overload 429.
+- **Daily-cap 429 is distinguishable:** the daily byte cap answers 429
+  with `{"error":"daily-cap"}`; the queue maps that to the daily-limit
+  copy (`You've recorded a lot today — please continue tomorrow.`) and
+  stops, never the "Your internet paused" overflow path or a retry loop.
+  Plain overload 429s keep retrying with backoff.
+- **Amended ruling record:** the earlier ruling accepted one shared
+  60/min per-IP bucket for take traffic on the premise that "normal
+  recorder traffic is only a few requests/minute" — **that premise was
+  false**: a continuously draining recorder posted ~60 chunk requests/min
+  plus 4 heartbeats, exhausting the shared bucket and starving the whole
+  family behind the tunnel. The per-take bucket + client cadence above
+  replace that premise; the remaining shared `ip|` bucket is kept only
+  for the low-rate tokenless surface.
 - Why not trust `CF-Connecting-IP` / `X-Forwarded-For`: that is a server
   code change with spoofing considerations (the header is only safe when
   the server is reachable exclusively through a trusted proxy; today the
   same server also answers on loopback/tailnet), and is **not built** for
   v1. Revisit only if real usage demands it.
-- **Cost if wrong:** on an everyone-records-at-once minute, tokenless
-  requests (statics, heartbeats/chunks, recovery) can briefly see 429s
-  while the single 60/min window is full; the queue backs off and retries
-  (take safe, batch cadence stretches by seconds) and a recovery/static
-  request could retry a minute later. If this ever bites, the fix is a
-  server change (a take-id-keyed bucket or trusted-proxy header parsing),
-  not a deploy knob.
+- **Cost if wrong:** per-take buckets remove continuous-drain starvation;
+  if many tokenless bursts coincide (a dozen page loads + recoveries in
+  one minute), those shared-bucket requests can briefly see 429s — the
+  page load/static retries, recovery retries a minute later, and no take
+  bytes are at risk (take routes have their own buckets and the queue
+  retains its bytes). If that ever bites, the fix is a server change
+  (trusted-proxy header parsing), not a deploy knob.
 
 ### Admin page — header-capable client note
 
@@ -166,8 +188,16 @@ a clean checkout). Variables:
 | `TELEGRAM_CHAT_ID` | Josh's chat/group id | |
 | `TUNNEL_TOKEN` | Cloudflare named-tunnel token | Secret; anyone with it can run the tunnel; rotate if leaked |
 | `VIDEOLEGACY_ENV_FILE` | Optional compose-level override for the env file path (default `.env`) | Used by `deploy/verify.sh`'s throwaway env; normally unset |
+| `TZ` | Timezone for schedules and day keys (`Monday 08:00 local`, nightly 02:00, digest/backup day keys) | Compose passes `TZ: ${TZ:-UTC}`; default UTC. Set your timezone (e.g. `America/New_York`) so "Monday 08:00 local" means local; dev-host behavior is unchanged (Node uses the host timezone when `TZ` is unset) |
 | `DEVICE_WALL` | Identity ladder runtime default (`true`) | Runtime tunable in admin (`identity.device_wall`) overrides it |
-| `MAX_BODY_BYTES` (`15728640`), `QUEUE_CAP_BYTES` (`30000000`), `TAKE_CAP_MINUTES` (`60`), `BACKSTOP_MINUTES` (`30`) | Optional limit overrides | Defaults are the spec values; usually leave unset |
+| `MAX_BODY_BYTES` (`15728640`), `BACKSTOP_MINUTES` (`30`) | Optional limit overrides | Defaults are the spec values; usually leave unset |
+
+Page-level constants are **not** env overrides in v1 — they live in the
+browser code: upload cadence 3 s / 1 MiB (`BATCH_INTERVAL_MS`,
+`BATCH_BYTES` in `web/upload-queue.js`), capture batch/request ceiling
+15 MiB (`MAX_BATCH_BYTES`), queue cap 30 MiB (`QUEUE_CAP_BYTES`), and the
+60-minute take cap (`web/recorder.js`, warn at 58 min). Changing them is a
+code change, not a `.env` edit.
 
 `PORT`, `ADMIN_PORT` (in-container), `DATA_DIR=/data`, `DB_PATH=/db/videolegacy.db`
 are fixed by the compose `environment:` block; `deploy/.env`'s `ADMIN_PORT`
@@ -345,8 +375,9 @@ with the pinned flags lands the exact §6.5 path.
    Expected evidence: a `https://drive.google.com/...` URL on stdout;
    opening it in an incognito/logged-out browser plays the sample (subject
    to Google's player/sign-in/abuse heuristics). Revoke when done:
-   `rclone link --unlink gdrive:"Family Stories/..."` or remove the
-   permission in Drive. Clean the throwaway test files afterwards.
+   `rclone --config "$HOME/.config/videolegacy/rclone-verify.conf" link --unlink gdrive:"Family Stories/..."`
+   or remove the permission in Drive. Clean the throwaway test files
+   afterwards.
 
 ---
 
@@ -445,17 +476,36 @@ with the pinned flags lands the exact §6.5 path.
    implicit TLS), `SMTP_USER=<login>`, `SMTP_PASS=<SMTP key>`,
    `SMTP_FROM=<sender@yourdomain>`, `SMTP_TO=<your inbox>`.
 5. Restart/recreate the server (`docker compose -f deploy/docker-compose.yml
-   up -d`) and send a real digest to test:
+   up -d`). Before the first admin curl, load `deploy/.env` into your
+   shell so `$ADMIN_TOKEN` is actually populated — run from the repo
+   root, and never echo it:
+
+   ```sh
+   set -a; . deploy/.env; set +a
+   ```
+
+   Then send a real digest to test (this fresh install's first digest is
+   where the first-run annual archive-account sign-in reminder evidence
+   lives):
 
    ```sh
    curl -fsS -X POST -H "x-admin-token: $ADMIN_TOKEN" \
+     -H 'content-type: application/json' -d '{"force":true}' \
      http://$(tailscale ip -4):8081/api/digest/resend
    ```
 
-   Expected evidence: JSON `{"ok":true}`; email arrives in `SMTP_TO`; in
-   Gmail/mail client "Show original" shows `SPF: PASS`, `DKIM: PASS`
-   (from your domain), `DMARC: PASS`. (Unconfigured SMTP is an honest
-   no-op that logs a skip and sends nothing.)
+   Expected evidence: JSON `{"sent":true}` (a non-forced same-day repeat
+   would honestly answer `{"sent":false,"reason":"already-sent-today"}`);
+   email arrives in `SMTP_TO` and **includes the archive-account sign-in
+   reminder line** (fresh install → annual reminder due); in Gmail/mail
+   client "Show original" shows `SPF: PASS`, `DKIM: PASS` (from your
+   domain), `DMARC: PASS`. Record the reminder-line evidence here (Step 9
+   only asserts the Monday digest's normal content). Note the
+   one-digest-per-day invariant: a manual send (forced or not) sets
+   today's marker and suppresses that day's scheduled Monday digest — by
+   design; the reminder marker is set only when the reminder line was
+   actually sent. (Unconfigured SMTP is an honest no-op that logs a skip
+   and sends nothing.)
 
 ---
 
@@ -475,7 +525,9 @@ with the pinned flags lands the exact §6.5 path.
    `deploy/.env`, then recreate the server (`docker compose -f
    deploy/docker-compose.yml up -d`).
 4. End-to-end check with a delete request on a test take (take ids are
-   in the admin API):
+   in the admin API). If this is a new shell, re-run
+   `set -a; . deploy/.env; set +a` from the repo root first (never echo
+   it):
 
    ```sh
    curl -sS -H "x-admin-token: $ADMIN_TOKEN" \
@@ -633,7 +685,9 @@ Work through every line; each has an evidence check.
 - [ ] `deploy/cloudflared.yml` hostname edited to the real hostname; ingress
       validated; Cloudflare dashboard has **only** the public hostname →
       `http://server:8080` route; `curl https://<hostname>/api/health` → `{"ok":true}`.
-- [ ] Tailnet-only admin + tunnel isolation enforcement:
+- [ ] Tailnet-only admin + tunnel isolation enforcement (if this is a
+      new shell, re-run `set -a; . deploy/.env; set +a` from the repo
+      root first so `$ADMIN_TOKEN` is populated — never echo it):
       - from a tailnet device with header-capable client:
         `curl -fsS -H "x-admin-token: $ADMIN_TOKEN" http://$(tailscale ip -4):8081/api/people`
         → JSON `{"people":[...]}` (200);
@@ -654,27 +708,39 @@ Work through every line; each has an evidence check.
       record ~5 s video, stop, see "Saved"; admin takes list shows
       `saved`; arrival email arrives at `SMTP_TO` with the watch link and
       Drive path; Telegram is untouched for arrivals (email only).
-- [ ] Drive layout exact: `rclone lsl "gdrive:Family Stories/<Person>/<YYYY>"` shows
-      `YYYY-MM-DD HHmm — video.mp4` (and `originals/` only if it was a
-      WebM re-encode) plus the `.json` sidecar; sidecar has sha256,
-      duration, device, take id; `rclone lsjson --stat --hash` md5 matches;
-      local mirror exists at `docker compose -f deploy/docker-compose.yml exec server ls -l "/data/mirror/Family Stories/<Person>/<YYYY>"`.
+- [ ] Drive layout exact:
+      `rclone --config "$HOME/.config/videolegacy/rclone.conf" lsl "gdrive:Family Stories/<Person>/<YYYY>"`
+      shows `YYYY-MM-DD HHmm — video.mp4` (and `originals/` only if it
+      was a WebM re-encode) plus the `.json` sidecar; sidecar has sha256,
+      duration, device, take id;
+      `rclone --config "$HOME/.config/videolegacy/rclone.conf" lsjson --stat --hash "gdrive:Family Stories/<Person>/<YYYY>/<file>.mp4"`
+      md5 matches; local mirror exists at
+      `docker compose -f deploy/docker-compose.yml exec server ls -l "/data/mirror/Family Stories/<Person>/<YYYY>"`.
 - [ ] Watch link opens in an incognito/logged-out browser and plays
       (record behavior; Google may show its own sign-in prompt/abuse
-      heuristics — Drive's player is not ours). Revocation works (`rclone
-      link --unlink ...` or Drive permission removal — a leaked watch
-      link is a leaked recording; treat it as a secret).
+      heuristics — Drive's player is not ours). Revocation works:
+      `rclone --config "$HOME/.config/videolegacy/rclone.conf" link --unlink "gdrive:Family Stories/<Person>/<YYYY>/<file>.mp4"`
+      or Drive permission removal — a leaked watch link is a leaked
+      recording; treat it as a secret).
 - [ ] Delete request from the saved screen: Telegram receives
       `Delete request: ...`; admin shows the open request; **no take/file
       is deleted**; mark handled in admin when dealt with.
-- [ ] Recovery flow: `POST /api/recover/start` from a second device sends
-      a recovery email (Brevo); success rotates the tail and resets
-      devices per §6.1a.
-- [ ] Digest resend (`POST /api/digest/resend`) arrives; the first digest
-      carries the archive-account sign-in reminder line (annual reminder
-      is due initially); recovery-codes counts, mirror size, incidents
-      render.
-- [ ] Overnight backup: after 02:00 local, `rclone lsf "gdrive:Family Stories/_system/"`
+- [ ] Identity flows: a second device at the wall gets one email code
+      (`POST /api/recover/start` → Brevo) and typing it verifies that
+      device and reloads the CURRENT link (no rotation; device A's link
+      and registry survive). Tokenless lost-link recovery (the page's
+      "Lost your link?" check without a live token) rotates the tail and
+      resets the device registry per §6.1a.
+- [ ] Monday digest normal content renders (per-person takes/minutes/days
+      since last take, stuck staging, open delete requests, recovery-codes
+      counts, mirror size/drift, storage, incidents, and the tunnel line);
+      the first-run archive-account sign-in reminder evidence lives in
+      Step 4's test digest. `POST /api/digest/resend` with
+      `{"force":true}` returns `{"sent":true}` and sends now (it bypasses
+      today's marker); a manual send suppresses that day's scheduled
+      Monday digest by design (one-digest-per-day invariant).
+- [ ] Overnight backup: after 02:00 local,
+      `rclone --config "$HOME/.config/videolegacy/rclone.conf" lsf "gdrive:Family Stories/_system/"`
       lists the SQLite backup + event-log files; failures would record
       `backup-failed` in the digest.
 - [ ] Uptime monitor is up (Step 6) and its alert path was tested.
@@ -747,8 +813,9 @@ The stack has no home-laptop coupling beyond the two named volumes and
 6. Expected evidence: VPS `docker compose ps` both healthy;
    `curl https://<hostname>/api/health` → `{"ok":true}`; admin reachable
    only at VPS tailnet IP:8081 with header; existing people/takes history
-   intact (`GET /api/takes`); `rclone lsd gdrive:"Family Stories"` sees
-   the archive; local mirror files present; one new test take saves
+   intact (`GET /api/takes`);
+   `rclone --config "$HOME/.config/videolegacy/rclone.conf" lsd gdrive:"Family Stories"`
+   sees the archive; local mirror files present; one new test take saves
    end-to-end; new arrival email/watch link work. Rollback: start the
    laptop stack again and revert DNS/replica.
 
@@ -761,8 +828,10 @@ data after **2 years** of inactivity; the archive lives in the daughter's
 dedicated account, so Josh signs into it yearly (and uses Drive for a few
 minutes). The app carries a once-a-year reminder in the Monday digest
 (`annual-reminder:last-sent` in `system_state`; fires when >350 days have
-elapsed — including the first digest). This requirement is Josh's to
-honor; the app makes it impossible to forget.
+elapsed — including the first digest). The first-run occurrence is
+evidenced in Step 4's test digest; the marker is set only when the
+reminder line was actually included in a sent digest. This requirement
+is Josh's to honor; the app makes it impossible to forget.
 
 1. When the reminder line
    `Archive-account sign-in reminder: sign into the archive account and
@@ -797,6 +866,12 @@ honor; the app makes it impossible to forget.
 - **Upgrades**: image pins live in `server/Dockerfile` and
   `deploy/docker-compose.yml`; bump deliberately, re-run `bash
   deploy/verify.sh`, update the plan's provenance rows if a pin changes.
+  **Migrations:** the SQLite schema migrations run automatically at boot
+  when the new image starts; never edit a shipped migration. Before
+  upgrading, stop the stack
+  (`docker compose -f deploy/docker-compose.yml stop`) and back up the
+  `db` volume (the SQLite DB + `rclone.conf`) per Step 10's volume-tar
+  commands; the `data` volume (takes + mirror) moves with it.
 
 ---
 

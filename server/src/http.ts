@@ -66,6 +66,8 @@ export interface HttpDeps {
   notify?: Pick<Notify, "pingTelegram" | "sendDigest">;
   /** Injectable clock for Task 12's timestamps (delete requests, admin recovery view). */
   clock?: Clock;
+  /** Error/log sink; defaults to console.error. Tests inject a capture. */
+  log?: (line: string) => void;
 }
 
 export interface Servers {
@@ -157,6 +159,7 @@ export function createHttpServer(deps: HttpDeps): Servers {
   const identity = deps.identity ?? createIdentity({ db: deps.db, cfg: deps.cfg });
   const notify = deps.notify ?? createNotify({ db: deps.db, cfg: deps.cfg });
   const clock = deps.clock ?? realClock;
+  const log = deps.log ?? console.error;
   const router = new Router()
     .add("GET", "/r/:token", (req, res, params) => {
       serveTokenPage(deps, identity, req, res, params.token);
@@ -178,13 +181,13 @@ export function createHttpServer(deps: HttpDeps): Servers {
       serveFinish(deps, ingest, req, res, params.id),
     )
     .add("POST", "/api/takes/:id/delete-request", (req, res, params) =>
-      serveDeleteRequest(deps, notify, clock, req, res, params.id),
+      serveDeleteRequest(deps, notify, clock, log, req, res, params.id),
     )
     .add("POST", "/api/recover/start", (req, res) => serveRecoverStart(deps, identity, req, res))
     .add("POST", "/api/recover/check", (req, res) => serveRecoverCheck(deps, identity, req, res));
 
   const publicServer = createServer((req, res) => {
-    void handlePublicRequest(deps, limiter, router, req, res);
+    void handlePublicRequest(deps, limiter, router, log, req, res);
   });
 
   // Task 12's tailnet-only admin page + JSON API on adminPort.
@@ -197,6 +200,7 @@ async function handlePublicRequest(
   deps: HttpDeps,
   limiter: RateLimiter,
   router: Router,
+  log: (line: string) => void,
   req: IncomingMessage,
   res: ServerResponse,
 ): Promise<void> {
@@ -214,7 +218,7 @@ async function handlePublicRequest(
     }
 
     const token = requestToken(url);
-    if (!limiter.allow(rateKey(deps.db, token, clientIp(req)))) {
+    if (!limiter.allow(rateKey(deps.db, url.pathname, token, clientIp(req)))) {
       const headers: Record<string, string> = { "content-type": "text/plain; charset=utf-8" };
       if (isApiPath(url.pathname)) {
         headers["cache-control"] = "no-store";
@@ -238,7 +242,7 @@ async function handlePublicRequest(
   } catch (err) {
     // Plain language out, the details to the log — an operator debugging a
     // silent 500 has nothing to go on.
-    console.error(`request failed: ${req.method} ${req.url ?? "/"}: ${err instanceof Error ? err.stack : String(err)}`);
+    log(`request failed: ${req.method} ${redactTokenQuery(req.url ?? "/")}: ${err instanceof Error ? err.stack : String(err)}`);
     if (!res.headersSent) {
       res.writeHead(500, { "content-type": "text/plain; charset=utf-8" });
       res.end("Something went wrong on our end — please try again in a minute.");
@@ -246,6 +250,15 @@ async function handlePublicRequest(
       res.end();
     }
   }
+}
+
+/**
+ * Redact token values from a URL for error logging: `?token=...` (or
+ * `&token=...`) becomes `token=[redacted]`, so an operator still gets the
+ * route and failure but never the bearer credential.
+ */
+export function redactTokenQuery(rawUrl: string): string {
+  return rawUrl.replace(/([?&]token=)[^&#]*/gi, "$1[redacted]");
 }
 
 /**
@@ -264,14 +277,25 @@ function requestToken(url: URL): string | undefined {
 }
 
 /**
- * Rate-limit key. A token that resolves to a person gets its own bucket
- * (sha256 of the token — never the token itself — plus the client IP), so
- * one person's runaway tab never blocks anyone else. Requests with no
- * token, or a token that resolves to nobody, share one per-IP bucket:
- * nothing to key on per-token, and it blunts scans that spray random
- * tails.
+ * Rate-limit key. Take-scoped routes (`/api/takes/:id` status plus
+ * `/chunk|heartbeat|finish|delete-request`) key on the unguessable take
+ * id — `take|<takeId>|<ip>`, token-grade entropy — so one recorder's
+ * continuous drain never consumes the shared tokenless bucket for the
+ * whole family. A page token that resolves to a person gets its own
+ * bucket (`token|<sha256>|<ip>`). The remaining tokenless surface
+ * (pages/statics, POST /api/takes, /api/recover/*, unknown-token scans)
+ * shares `ip|<ip>` — genuinely low rate.
  */
-function rateKey(db: Db, token: string | undefined, ip: string): string {
+function rateKey(
+  db: Db,
+  pathname: string,
+  token: string | undefined,
+  ip: string,
+): string {
+  const takeId = takeIdForRateKey(pathname);
+  if (takeId !== null) {
+    return `take|${takeId}|${ip}`;
+  }
   if (token !== undefined) {
     const resolved = db.lookupToken(token);
     if (resolved !== null && "person" in resolved) {
@@ -279,6 +303,14 @@ function rateKey(db: Db, token: string | undefined, ip: string): string {
     }
   }
   return `ip|${ip}`;
+}
+
+/** Extract the take id from the take-scoped route paths (null otherwise). */
+function takeIdForRateKey(pathname: string): string | null {
+  const match = /^\/api\/takes\/([^/]+)(?:\/(?:chunk|heartbeat|finish|delete-request))?$/.exec(
+    pathname,
+  );
+  return match === null ? null : match[1];
 }
 
 /**
@@ -425,7 +457,9 @@ async function serveCreateTake(
     plainReply(res, 400, CANT_START_BODY);
     return;
   }
-  const created = ingest.createTake(resolved.person.id, kind);
+  const device =
+    isRecord(payload) && typeof payload.device === "string" ? payload.device : null;
+  const created = ingest.createTake(resolved.person.id, kind, device);
   if ("limited" in created) {
     plainReply(res, 429, DAILY_LIMIT_BODY);
     return;
@@ -484,8 +518,9 @@ async function serveAppendChunk(
   } catch (err) {
     if (err instanceof DailyByteLimitError) {
       // The day's budget ran out between the fast-path pre-check and the
-      // commit — the same plain-language refusal, from the enforcement point.
-      plainReply(res, 429, DAILY_LIMIT_BODY);
+      // commit — the same distinguishable daily-cap marker, from the
+      // enforcement point.
+      jsonReply(res, 429, { error: "daily-cap" });
       return;
     }
     throw err;
@@ -504,7 +539,10 @@ async function serveAppendChunk(
       jsonReply(res, 410, { status: result.takeStatus, savedBytes: result.nextOffset });
       return;
     case "limited":
-      plainReply(res, 429, DAILY_LIMIT_BODY);
+      // The daily byte cap is distinguishable from the overload 429 so
+      // the upload queue maps it to the daily-limit copy, not "internet
+      // paused" / retry-forever.
+      jsonReply(res, 429, { error: "daily-cap" });
       return;
   }
 }
@@ -629,12 +667,13 @@ async function serveFinish(
  * take returns the same confirmation without inserting a second row and
  * without re-pinging Telegram (a double-tap / request storm stays one
  * ping); once Josh marks a request handled, a later tap opens a fresh one.
- * Tokenless, so it joins the per-IP rate bucket automatically.
+ * Take-scoped route, so it keys on its own per-take bucket.
  */
 async function serveDeleteRequest(
   deps: HttpDeps,
   notify: Pick<Notify, "pingTelegram">,
   clock: Clock,
+  log: (line: string) => void,
   req: IncomingMessage,
   res: ServerResponse,
   takeId: string,
@@ -652,15 +691,17 @@ async function serveDeleteRequest(
     new Date(clock.now()).toISOString(),
   );
   if (created) {
-    try {
-      await notify.pingTelegram(`Delete request: ${person.name} — take ${take.id}`);
-    } catch (err) {
-      console.error(
-        `delete request ping failed for take ${take.id}: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-      );
-    }
+    // Fire-and-forget after the row is recorded: the confirmation never
+    // waits on Telegram; failures are contained and logged.
+    void Promise.resolve()
+      .then(() => notify.pingTelegram(`Delete request: ${person.name} — take ${take.id}`))
+      .catch((err) => {
+        log(
+          `delete request ping failed for take ${take.id}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      });
   }
   plainReply(res, 200, DELETE_REQUEST_CONFIRMATION);
 }
@@ -704,17 +745,26 @@ async function serveRecoverStart(
 }
 
 /**
- * `POST /api/recover/check {email, code}` → 200 `{url}` (the fresh link;
- * the old one retired) / 400 `{error:"bad"}` / 429 `{error:"locked"}`.
+ * `POST /api/recover/check {email, code, token?}` → 200 `{ok:true}` (wall
+ * verification on the CURRENT link) or 200 `{url}` (tokenless recovery:
+ * fresh link; old one retired) / 400 `{error:"bad"}` / 429 `{error:"locked"}`.
  *
- * On success the ROUTE does what the identity interface leaves to it: it
- * remembers the device that just proved the inbox (spec §6.1a: "…then is
- * remembered") — reusing the request's existing `vl_dev` cookie when
- * present (a shared iPad's cookie must never be stomped: it also
- * remembers the other partner) and setting a fresh one otherwise. The
- * registry was just reset by the rotation, so this device becomes the
- * fresh link's known device; the page navigates to the returned url and
- * its next /api/person call is remembered.
+ * The two flows are split by whether the caller proves it holds a live
+ * token for this person's page (spec §6.1a):
+ *  - Wall verification (the walled page sends its URL's live token):
+ *    verify the code, delete the one-time code, remember the verifying
+ *    device, and leave the current link + device registry untouched — no
+ *    issueToken, no clearDevices. The page reloads/re-renders the current
+ *    `/r/:token`, which now passes the gate. A relative's second device
+ *    must never kill device A's live link.
+ *  - Tokenless recovery (no live token presented, or a token for another
+ *    person): verify, delete the code, rotate the link and reset the
+ *    device registry, and return the fresh URL.
+ *
+ * Both flows share the same per-email attempt/lockout account in
+ * `identity.checkCode`. On success the route remembers the verifying
+ * device (reusing an existing `vl_dev` cookie when present so a shared
+ * iPad never stomps the other partner's cookie; fresh otherwise).
  */
 async function serveRecoverCheck(
   deps: HttpDeps,
@@ -740,11 +790,23 @@ async function serveRecoverCheck(
   }
   const email = isRecord(payload) && typeof payload.email === "string" ? payload.email.trim() : null;
   const code = isRecord(payload) && typeof payload.code === "string" ? payload.code : null;
+  const presentedToken =
+    isRecord(payload) && typeof payload.token === "string" && payload.token !== ""
+      ? payload.token
+      : null;
   if (email === null || email === "" || email.length > 254 || code === null) {
     jsonReply(res, 400, { error: "malformed" });
     return;
   }
-  const result = identity.checkCode(email, code);
+  const emailPerson = deps.db.getPersonByEmail(email);
+  const resolvedToken =
+    presentedToken === null ? null : deps.db.lookupToken(presentedToken);
+  const wallToken =
+    resolvedToken !== null &&
+    "person" in resolvedToken &&
+    emailPerson !== undefined &&
+    resolvedToken.person.id === emailPerson.id;
+  const result = identity.checkCode(email, code, { recovery: !wallToken });
   if (result === "bad") {
     jsonReply(res, 400, { error: "bad" });
     return;
@@ -753,9 +815,9 @@ async function serveRecoverCheck(
     jsonReply(res, 429, { error: "locked" });
     return;
   }
-  const person = deps.db.getPersonByEmail(email);
+  const person = emailPerson ?? deps.db.getPersonByEmail(email);
   if (person === undefined) {
-    // Unreachable in-process (checkCode just rotated for this email), but
+    // Unreachable in-process (checkCode just verified for this email), but
     // never hand out a success without a person to remember.
     jsonReply(res, 400, { error: "bad" });
     return;
@@ -763,7 +825,11 @@ async function serveRecoverCheck(
   const cookieId = parseDeviceCookie(req.headers.cookie) ?? generateDeviceId();
   identity.rememberDevice(person.id, cookieId);
   res.setHeader("set-cookie", deviceCookieHeader(cookieId));
-  jsonReply(res, 200, { url: result.url });
+  if ("url" in result) {
+    jsonReply(res, 200, { url: result.url });
+    return;
+  }
+  jsonReply(res, 200, { ok: true });
 }
 
 /** Read a request body up to `cap` bytes, then discard the rest (I5, bounded memory). */

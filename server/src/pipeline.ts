@@ -54,6 +54,17 @@ export interface Pipeline {
    * time globally (§6.8: one ffmpeg at a time).
    */
   processTake(takeId: string): Promise<void>;
+  /**
+   * Retry normalize for a saved take whose latest normalize disposition was
+   * a failure: re-encode from the verified original and replace the derived
+   * archive + watch link + mirror, never touching the original.
+   */
+  retryNormalize(takeId: string): Promise<void>;
+  /**
+   * Retry the sidecar for a saved take whose upload/write failed: re-copy
+   * only the sidecar (no re-encode).
+   */
+  retrySidecar(takeId: string): Promise<void>;
 }
 
 export interface PipelineDeps {
@@ -103,13 +114,20 @@ export function buildNormalizeArgs(
     return ["-i", input, "-c", "copy", "-movflags", "+faststart", output];
   }
   if (p.vcodec === "") {
-    return ["-i", input, "-c:a", "aac", "-b:a", "96k", "-threads", "2", output];
+    return [
+      "-i", input,
+      "-c:a", "aac", "-b:a", "96k",
+      "-threads", "2",
+      "-movflags", "+faststart",
+      output,
+    ];
   }
   return [
     "-i", input,
     "-c:v", "libx264", "-preset", "veryfast", "-b:v", "1500k",
     "-c:a", "aac", "-b:a", "96k",
     "-threads", "2",
+    "-movflags", "+faststart",
     output,
   ];
 }
@@ -129,6 +147,16 @@ export const STUCK_PIPELINE_MS = 15 * 60_000;
 
 /** Failed-upload / failed-share retry cadence (spec §6.7 retry queue). */
 export const RETRY_FAILED_AFTER_MS = 15 * 60_000;
+
+/**
+ * Bounded retry counts for saved takes with derived-work failures (spec
+ * §6.4 "retry normalize later; the take is still saved"): after this many
+ * attempts a digest-visible give-up event is recorded and no further
+ * work is attempted. Five matches the 15-min cadence for roughly an hour
+ * of transient-failure recovery without retrying forever.
+ */
+export const MAX_NORMALIZE_RETRIES = 5;
+export const MAX_SIDECAR_RETRIES = 5;
 
 export class FfmpegWatchdogError extends Error {
   constructor(message: string) {
@@ -270,12 +298,12 @@ export function createPipeline(deps: PipelineDeps): Pipeline {
   const inFlight = new Map<string, Promise<void>>();
   let chain: Promise<void> = Promise.resolve();
 
-  function processTake(takeId: string): Promise<void> {
+  function enqueueTake(takeId: string, work: () => Promise<void>): Promise<void> {
     const existing = inFlight.get(takeId);
     if (existing !== undefined) {
       return existing; // the no-op: observe the in-flight run, never double it
     }
-    const run = chain.then(() => processOne(takeId));
+    const run = chain.then(work);
     inFlight.set(takeId, run);
     chain = run.catch(() => undefined); // a failed take never poisons the chain
     void run.then(() => {
@@ -284,6 +312,18 @@ export function createPipeline(deps: PipelineDeps): Pipeline {
       inFlight.delete(takeId);
     });
     return run;
+  }
+
+  function processTake(takeId: string): Promise<void> {
+    return enqueueTake(takeId, () => processOne(takeId));
+  }
+
+  function retryNormalize(takeId: string): Promise<void> {
+    return enqueueTake(takeId, () => retryNormalizeOne(takeId));
+  }
+
+  function retrySidecar(takeId: string): Promise<void> {
+    return enqueueTake(takeId, () => retrySidecarOne(takeId));
   }
 
   async function processOne(takeId: string): Promise<void> {
@@ -383,6 +423,75 @@ export function createPipeline(deps: PipelineDeps): Pipeline {
   }
 
   /**
+   * Write the sidecar next to the local original and copy it to Drive
+   * (best-effort metadata; failures are recorded as `failed-sidecar` and
+   * never fail the take). Shared by the normal saved path and the sidecar
+   * retry stage (no re-transcode). Returns whether both steps succeeded.
+   */
+  async function writeAndUploadSidecar(
+    take: TakeRow,
+    person: Person,
+    p: Probe,
+    collision: number,
+    derivedPath: string,
+  ): Promise<boolean> {
+    const originalPath = join(takesDir, take.id);
+    const sidecarPath = `${originalPath}.json`;
+
+    // The best-known duration: the derived file's own ffprobe when it
+    // exists (post-normalize), else the verified original (whose probe
+    // already succeeded); the row's finish-call value as the last fallback.
+    let duration: number | null = null;
+    const probeSource = existsSync(derivedPath)
+      ? derivedPath
+      : existsSync(originalPath)
+        ? originalPath
+        : null;
+    if (probeSource !== null) {
+      try {
+        duration = await probeDurationSeconds(probeSource);
+      } catch {
+        duration = null;
+      }
+    }
+    if (duration === null && take.duration !== null) {
+      duration = take.duration / 1000;
+    }
+    if (take.duration === null && duration !== null) {
+      db.backfillTakeDuration(take.id, Math.round(duration * 1000));
+    }
+
+    // Spec §6.5 sidecar shape: takeId, kind, sha256 of the ORIGINAL (the
+    // recorded bytes' identity), duration, device (from take creation).
+    const sidecar = {
+      takeId: take.id,
+      kind: take.kind,
+      sha256: await sha256File(originalPath),
+      duration,
+      device: take.device ?? null,
+    };
+    let wrote = false;
+    try {
+      mkdirSync(takesDir, { recursive: true });
+      writeFileSync(sidecarPath, `${JSON.stringify(sidecar, null, 2)}\n`);
+      wrote = true;
+    } catch (err) {
+      log(`pipeline: take ${take.id} sidecar write failed: ${errText(err)}`);
+      db.recordEvent(take.id, "failed-sidecar", errText(err));
+    }
+    if (wrote && existsSync(sidecarPath)) {
+      try {
+        await drive.copyToDrive(sidecarPath, remotePathFor(person, take, "sidecar", p, collision));
+      } catch (err) {
+        log(`pipeline: take ${take.id} sidecar upload failed: ${errText(err)}`);
+        db.recordEvent(take.id, "failed-sidecar", errText(err));
+        return false;
+      }
+    }
+    return wrote;
+  }
+
+  /**
    * The saved conclusion both success paths share: sidecar alongside the
    * archive copy (written locally, copied to Drive best-effort — it is
    * regenerable metadata, never worth failing a take over), share link
@@ -400,52 +509,7 @@ export function createPipeline(deps: PipelineDeps): Pipeline {
     collision: number,
     email: { email: "arrival" } | { email: "failure"; reason: string },
   ): Promise<void> {
-    const originalPath = join(takesDir, take.id);
-    const sidecarPath = `${originalPath}.json`;
-
-    // The best-known duration: the derived file's own ffprobe (it is
-    // well-formed post-normalize); the row's value when normalize failed —
-    // guarded by existence so the saved-with-original path never spawns a
-    // ffprobe that is doomed to fail on a file that cannot be there.
-    let durationSeconds: number | null = null;
-    if (existsSync(derivedPath)) {
-      try {
-        durationSeconds = await probeDurationSeconds(derivedPath);
-      } catch {
-        durationSeconds = null;
-      }
-    }
-    if (durationSeconds === null && take.duration !== null) {
-      durationSeconds = take.duration / 1000;
-    }
-    if (take.duration === null && durationSeconds !== null) {
-      db.backfillTakeDuration(take.id, Math.round(durationSeconds * 1000));
-    }
-
-    // The sidecar: sha256 of the ORIGINAL (the recorded bytes' identity),
-    // duration, take id, kind. "device" is absent — v1 captures no
-    // per-take device descriptor (the client reports only a mime).
-    const sidecar = {
-      takeId: take.id,
-      kind: take.kind,
-      sha256: await sha256File(originalPath),
-      durationSeconds,
-    };
-    try {
-      mkdirSync(takesDir, { recursive: true });
-      writeFileSync(sidecarPath, `${JSON.stringify(sidecar, null, 2)}\n`);
-    } catch (err) {
-      log(`pipeline: take ${take.id} sidecar write failed: ${errText(err)}`);
-      db.recordEvent(take.id, "failed-sidecar", errText(err));
-    }
-    if (existsSync(sidecarPath)) {
-      try {
-        await drive.copyToDrive(sidecarPath, remotePathFor(person, take, "sidecar", p, collision));
-      } catch (err) {
-        log(`pipeline: take ${take.id} sidecar upload failed: ${errText(err)}`);
-        db.recordEvent(take.id, "failed-sidecar", errText(err));
-      }
-    }
+    await writeAndUploadSidecar(take, person, p, collision, derivedPath);
 
     try {
       const link = await drive.shareLink(watchRemote);
@@ -475,6 +539,92 @@ export function createPipeline(deps: PipelineDeps): Pipeline {
   }
 
   /**
+   * Normalize retry (spec §6.4: "retry normalize later; the take is still
+   * saved"). Re-encodes from the verified original, uploads/verifies the
+   * derived archive, replaces the watch link, and refreshes the sidecar —
+   * NEVER touching the original (I4). A failed attempt records its failure
+   * event and keeps the saved-with-original state untouched.
+   */
+  async function retryNormalizeOne(takeId: string): Promise<void> {
+    const take = db.getTake(takeId);
+    if (take === undefined || take.status !== "saved") return;
+    const person = db.getPerson(take.person_id);
+    if (person === undefined) return;
+    const originalPath = join(takesDir, takeId);
+    const originalStat = statSync(originalPath, { throwIfNoEntry: false });
+    if (originalStat === undefined || originalStat.size === 0) {
+      db.recordEvent(takeId, "take-file-missing", "retry normalize: original missing");
+      return;
+    }
+    let p: Probe;
+    try {
+      p = await probe(originalPath);
+    } catch (err) {
+      db.recordEvent(takeId, "failed-probe", errText(err));
+      return;
+    }
+    const kind: "video" | "voice" = take.kind === "voice" ? "voice" : "video";
+    const collision = db.driveCollisionIndex(take);
+    const derivedPath = `${originalPath}.${kind === "voice" ? "m4a" : "mp4"}`;
+    try {
+      await runFfmpeg(buildNormalizeArgs(originalPath, derivedPath, kind, p), ffmpegWatchdogMs);
+    } catch (err) {
+      const eventKind = err instanceof FfmpegWatchdogError ? "stuck-normalize" : "failed-normalize";
+      db.recordEvent(takeId, eventKind, errText(err));
+      return;
+    }
+    const archiveRemote = remotePathFor(person, take, "archive", p, collision);
+    try {
+      await drive.copyToDrive(derivedPath, archiveRemote);
+      if (!(await drive.verifyRemote(derivedPath, archiveRemote))) {
+        throw new Error(`verification failed for ${archiveRemote}`);
+      }
+    } catch (err) {
+      db.recordEvent(takeId, "failed-normalize", `retry archive upload failed: ${errText(err)}`);
+      return;
+    }
+    await writeAndUploadSidecar(take, person, p, collision, derivedPath);
+    try {
+      const link = await drive.shareLink(archiveRemote);
+      db.setTakeWatchUrl(takeId, link);
+    } catch (err) {
+      db.recordEvent(takeId, "failed-share", errText(err));
+      return;
+    }
+    db.recordEvent(takeId, "normalize-retry-succeeded", archiveRemote);
+  }
+
+  /**
+   * Sidecar retry: re-copy (and if needed regenerate) only the sidecar —
+   * no ffmpeg, no re-upload of the original/archive, no share-link change.
+   */
+  async function retrySidecarOne(takeId: string): Promise<void> {
+    const take = db.getTake(takeId);
+    if (take === undefined || take.status !== "saved") return;
+    const person = db.getPerson(take.person_id);
+    if (person === undefined) return;
+    const originalPath = join(takesDir, takeId);
+    let p: Probe;
+    try {
+      p = await probe(originalPath);
+    } catch (err) {
+      db.recordEvent(takeId, "failed-sidecar", `sidecar retry probe failed: ${errText(err)}`);
+      return;
+    }
+    const kind: "video" | "voice" = take.kind === "voice" ? "voice" : "video";
+    const collision = db.driveCollisionIndex(take);
+    const derivedPath = `${originalPath}.${kind === "voice" ? "m4a" : "mp4"}`;
+    const ok = await writeAndUploadSidecar(take, person, p, collision, derivedPath);
+    if (ok) {
+      db.recordEvent(
+        takeId,
+        "sidecar-repaired",
+        remotePathFor(person, take, "sidecar", p, collision),
+      );
+    }
+  }
+
+  /**
    * The failed conclusion: terminal failed, the event, the failure email.
    * The retry queue re-drives failed-upload/failed-share takes; a repeated
    * failure of the same kind stays on the event log (digest-visible) but
@@ -500,7 +650,7 @@ export function createPipeline(deps: PipelineDeps): Pipeline {
     }
   }
 
-  return { processTake };
+  return { processTake, retryNormalize, retrySidecar };
 }
 
 // ---------------------------------------------------------------------------
@@ -572,6 +722,60 @@ export function createPipelineWorker(deps: {
       }
     } catch (err) {
       log(`pipeline worker: failed-take retry requeue failed: ${errText(err)}`);
+    }
+    //  3. saved-take normalize retry (spec §6.4): latest normalize terminal
+    //     is a failure older than the cadence, bounded by MAX_NORMALIZE_RETRIES;
+    //  4. saved-take sidecar retry (Minor 19): latest sidecar disposition is
+    //     failed-sidecar older than the cadence, bounded by MAX_SIDECAR_RETRIES.
+    try {
+      const cutoff = new Date(now - retryFailedAfterMs).toISOString();
+      const normalizeCandidates = deps.db.listNormalizeRetryCandidates(cutoff);
+      for (const take of normalizeCandidates) {
+        try {
+          const events = deps.db.eventsForTake(take.id);
+          if (events.some((e) => e.kind === "normalize-retries-exhausted")) continue;
+          const retries = events.filter((e) => e.kind === "normalize-retry").length;
+          if (retries >= MAX_NORMALIZE_RETRIES) {
+            deps.db.recordEvent(
+              take.id,
+              "normalize-retries-exhausted",
+              `after ${retries} retries`,
+            );
+            continue;
+          }
+          deps.db.recordEvent(take.id, "normalize-retry", `attempt ${retries + 1}`);
+          await deps.pipeline.retryNormalize(take.id);
+        } catch (err) {
+          log(`pipeline worker: normalize retry failed for ${take.id}: ${errText(err)}`);
+        }
+      }
+    } catch (err) {
+      log(`pipeline worker: normalize retry stage failed: ${errText(err)}`);
+    }
+    try {
+      const cutoff = new Date(now - retryFailedAfterMs).toISOString();
+      const sidecarCandidates = deps.db.listSidecarRetryCandidates(cutoff);
+      for (const take of sidecarCandidates) {
+        try {
+          const events = deps.db.eventsForTake(take.id);
+          if (events.some((e) => e.kind === "sidecar-retries-exhausted")) continue;
+          const retries = events.filter((e) => e.kind === "sidecar-retry").length;
+          if (retries >= MAX_SIDECAR_RETRIES) {
+            deps.db.recordEvent(
+              take.id,
+              "sidecar-retries-exhausted",
+              `after ${retries} retries`,
+            );
+            continue;
+          }
+          deps.db.recordEvent(take.id, "sidecar-retry", `attempt ${retries + 1}`);
+          await deps.pipeline.retrySidecar(take.id);
+        } catch (err) {
+          log(`pipeline worker: sidecar retry failed for ${take.id}: ${errText(err)}`);
+        }
+      }
+    } catch (err) {
+      log(`pipeline worker: sidecar retry stage failed: ${errText(err)}`);
     }
     try {
       const pending = deps.db.listTakesByStatus("finalizing");

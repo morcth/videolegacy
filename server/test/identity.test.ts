@@ -133,7 +133,7 @@ test("a second device with no cookie is code-required", () => {
   });
 });
 
-test("checkCode success: fresh link from baseUrl, rotation, registry reset, verifying device remembered", () => {
+test("checkCode recovery success: fresh link from baseUrl, rotation, registry reset, verifying device remembered", () => {
   withIdentity((f) => {
     const oldCookie = generateDeviceId();
     f.identity.rememberDevice(f.person.id, oldCookie);
@@ -141,8 +141,8 @@ test("checkCode success: fresh link from baseUrl, rotation, registry reset, veri
 
     f.identity.issueCode(EMAIL);
     assert.equal(f.sent.length, 1, "the walled device gets exactly one code email");
-    const result = f.identity.checkCode(EMAIL, f.sent[0].code);
-    assert.ok(typeof result === "object" && result !== null && "url" in result, "the correct code returns the fresh link");
+    const result = f.identity.checkCode(EMAIL, f.sent[0].code, { recovery: true });
+    assert.ok(typeof result === "object" && result !== null && "url" in result, "recovery returns the fresh link");
     if (typeof result !== "object" || !("url" in result)) return;
 
     // the fresh link is built from the db's baseUrl (the issueToken URL construction)
@@ -163,6 +163,23 @@ test("checkCode success: fresh link from baseUrl, rotation, registry reset, veri
     f.identity.rememberDevice(f.person.id, newCookie);
     assert.equal(f.identity.deviceGate(f.person.id, newCookie), "remembered");
     assert.equal(f.identity.deviceGate(f.person.id, oldCookie), "code-required", "the old device stays walled");
+  });
+});
+
+test("checkCode wall success (default): verifies only — no rotation, no registry reset, one-time code", () => {
+  withIdentity((f) => {
+    const oldCookie = generateDeviceId();
+    f.identity.rememberDevice(f.person.id, oldCookie);
+    f.identity.issueCode(EMAIL);
+    const code = f.sent[0].code;
+    const result = f.identity.checkCode(EMAIL, code);
+    assert.deepEqual(result, { verified: true }, "wall verification returns verified, not a rotated url");
+    // the live link and the old device are untouched
+    assert.ok(f.db.lookupToken(f.token) !== null, "wall verification never rotates the link");
+    assert.equal(f.identity.deviceGate(f.person.id, oldCookie), "remembered", "device A is not cleared");
+    assert.equal(f.db.countDevices(f.person.id), 1);
+    // the one-time code is consumed
+    assert.equal(f.identity.checkCode(EMAIL, code), "bad");
   });
 });
 
@@ -232,7 +249,7 @@ test("the code is valid through its 15-minute TTL, to the boundary ms", () => {
     f.identity.issueCode(EMAIL);
     f.clock.advance(15 * 60 * 1000);
     const result = f.identity.checkCode(EMAIL, f.sent[0].code);
-    assert.ok(typeof result === "object" && "url" in result, "valid at exactly the TTL");
+    assert.deepEqual(result, { verified: true }, "valid at exactly the TTL");
   });
 });
 
@@ -264,7 +281,56 @@ test("six wrong codes lock the email; the lockout expires and a fresh code works
     f.identity.issueCode(EMAIL);
     assert.equal(f.sent.length, 2);
     const fresh = f.sent[1].code;
-    assert.ok(typeof f.identity.checkCode(EMAIL, fresh) === "object", "post-lockout code succeeds");
+    const postLockout = f.identity.checkCode(EMAIL, fresh);
+    assert.ok(typeof postLockout === "object" && postLockout !== null, "post-lockout code succeeds");
+  });
+});
+
+test("re-issuing a code mid-attempts preserves the attempt count (no lockout evasion)", () => {
+  withIdentity((f) => {
+    f.identity.issueCode(EMAIL);
+    const firstCode = f.sent[0].code;
+    for (let i = 0; i < 2; i++) {
+      assert.equal(f.identity.checkCode(EMAIL, otherCode(firstCode)), "bad");
+    }
+    // re-issue before lockout: a fresh code is sent, but attempts stay at 2
+    f.identity.issueCode(EMAIL);
+    assert.equal(f.sent.length, 2);
+    const secondCode = f.sent[1].code;
+    for (let i = 0; i < 3; i++) {
+      assert.equal(f.identity.checkCode(EMAIL, otherCode(secondCode)), "bad", `attempt ${i + 3} is bad`);
+    }
+    assert.equal(f.identity.checkCode(EMAIL, secondCode), "locked", "the 6th attempt locks across the re-issue");
+    // lockout still expires honestly: after the window a fresh code works
+    f.clock.advance(15 * 60 * 1000 + 1);
+    f.identity.issueCode(EMAIL);
+    assert.equal(f.sent.length, 3);
+    const post = f.identity.checkCode(EMAIL, f.sent[2].code);
+    assert.ok(typeof post === "object" && post !== null, "post-lockout code succeeds");
+  });
+});
+
+test("enumeration parity: known and unknown emails produce the identical bad×5 → locked×1 sequence", () => {
+  withIdentity((f) => {
+    f.identity.issueCode(EMAIL);
+    const knownCode = f.sent[0].code;
+    const knownVerdicts: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const verdict = f.identity.checkCode(EMAIL, otherCode(knownCode));
+      knownVerdicts.push(typeof verdict === "string" ? verdict : "ok");
+    }
+    const unknownVerdicts: string[] = [];
+    for (let i = 0; i < 6; i++) {
+      const guess = String((i + 1) * 111111).padStart(6, "0");
+      const verdict = f.identity.checkCode("stranger@example.com", guess);
+      unknownVerdicts.push(typeof verdict === "string" ? verdict : "ok");
+    }
+    assert.deepEqual(knownVerdicts, ["bad", "bad", "bad", "bad", "bad", "locked"]);
+    assert.deepEqual(unknownVerdicts, knownVerdicts, "known and unknown verdict sequences must be identical");
+    // and the unknown lockout expires honestly too
+    f.clock.advance(15 * 60 * 1000 + 1);
+    const after = f.identity.checkCode("stranger@example.com", "123456");
+    assert.equal(after, "bad", "post-expiry starts a fresh attempt window");
   });
 });
 
@@ -528,14 +594,15 @@ test("recovery over HTTP: check success returns the fresh link, remembers the de
   await withServer(async (f, s) => {
     // device 1 registers, so a cookie-less request is the second device
     const first = await fetch(`${s.publicUrl}/r/${f.token}`);
-    assert.ok(cookiePair(first.headers.get("set-cookie")) !== null);
+    const cookie1 = cookiePair(first.headers.get("set-cookie"));
+    assert.ok(cookie1 !== null);
 
     // the second device: start → one code email
     const started = await postJson(s.publicUrl, "/api/recover/start", { email: EMAIL });
     assert.equal(started.status, 200);
     assert.equal(f.sent.length, 1);
 
-    // typed on this device: check → the fresh link + this device remembered
+    // typed on this device: check (NO live token → recovery) → the fresh link + this device remembered
     const checked = await postJson(s.publicUrl, "/api/recover/check", {
       email: EMAIL,
       code: f.sent[0].code,
@@ -558,9 +625,109 @@ test("recovery over HTTP: check success returns the fresh link, remembers the de
     const personBody = (await person.json()) as { name?: string };
     assert.equal(personBody.name, "Mom");
 
+    // tokenless recovery cleared the registry: only the verifying device is remembered, old device walls
+    assert.equal(f.db.countDevices(f.person.id), 1, "recovery resets the registry");
+    const oldDevice = await fetch(`${s.publicUrl}/api/person?token=${freshToken}`, {
+      headers: { cookie: cookie1 },
+    });
+    assert.equal(oldDevice.status, 403, "the old device cookie was cleared by rotation");
+
     // the old link retired: the old token serves the dead-link page
     const oldPage = await fetch(`${s.publicUrl}/r/${f.token}`);
     assert.ok((await oldPage.text()).includes("This link looks mistyped"));
+  });
+});
+
+test("wall verification over HTTP: live token proves the wall — no rotation, device A survives, device B remembered", async () => {
+  await withServer(async (f, s) => {
+    const first = await fetch(`${s.publicUrl}/r/${f.token}`);
+    const cookie1 = cookiePair(first.headers.get("set-cookie"));
+    assert.ok(cookie1 !== null);
+
+    // device B asks for a code; issue it through the real identity (recorder)
+    const started = await postJson(s.publicUrl, "/api/recover/start", { email: EMAIL });
+    assert.equal(started.status, 200);
+    assert.equal(f.sent.length, 1);
+
+    // walled check carries the live token it is standing on
+    const checked = await postJson(s.publicUrl, "/api/recover/check", {
+      email: EMAIL,
+      code: f.sent[0].code,
+      token: f.token,
+    });
+    assert.equal(checked.status, 200);
+    assert.deepEqual(JSON.parse(checked.body), { ok: true }, "wall success does not hand out a rotated link");
+    const pair = cookiePair(checked.setCookie);
+    assert.ok(pair !== null && /^vl_dev=[0-9a-f]{32}$/.test(pair));
+    assert.equal(checked.setCookie, pair + PINNED_COOKIE_SUFFIX);
+
+    // device A's token, cookie and registry row all survive
+    assert.ok(f.db.lookupToken(f.token) !== null, "device A's token still resolves");
+    const personA = await fetch(`${s.publicUrl}/api/person?token=${f.token}`, {
+      headers: { cookie: cookie1 },
+    });
+    assert.equal(personA.status, 200, "device A is still remembered");
+    assert.equal(f.db.countDevices(f.person.id), 2, "device B joined, device A was not wiped");
+    // device A can still create/record a take on the unchanged token
+    const created = await fetch(`${s.publicUrl}/api/takes`, {
+      method: "POST",
+      body: JSON.stringify({ token: f.token, kind: "video" }),
+      headers: { "content-type": "application/json", cookie: cookie1 },
+    });
+    assert.equal(created.status, 201, "device A can still record");
+    // device B passes the gate too
+    const personB = await fetch(`${s.publicUrl}/api/person?token=${f.token}`, {
+      headers: { cookie: pair },
+    });
+    assert.equal(personB.status, 200, "the verifying device is remembered");
+
+    // the code was one-time
+    const replay = await postJson(s.publicUrl, "/api/recover/check", {
+      email: EMAIL,
+      code: f.sent[0].code,
+      token: f.token,
+    });
+    assert.equal(replay.status, 400);
+    assert.equal(JSON.parse(replay.body).error, "bad");
+  });
+});
+
+test("wall and recovery share one per-email attempt/lockout account", async () => {
+  await withServer(async (f, s) => {
+    const first = await fetch(`${s.publicUrl}/r/${f.token}`);
+    assert.ok(cookiePair(first.headers.get("set-cookie")) !== null);
+    f.identity.issueCode(EMAIL);
+    const code = f.sent[0].code;
+    // two wrong attempts via the wall (live token)
+    for (let i = 0; i < 2; i++) {
+      const wallBad = await postJson(s.publicUrl, "/api/recover/check", {
+        email: EMAIL,
+        code: otherCode(code),
+        token: f.token,
+      });
+      assert.equal(wallBad.status, 400);
+      assert.equal(JSON.parse(wallBad.body).error, "bad");
+    }
+    // three more wrong attempts via tokenless recovery — the same counter reaches 5
+    for (let i = 0; i < 3; i++) {
+      const recBad = await postJson(s.publicUrl, "/api/recover/check", {
+        email: EMAIL,
+        code: otherCode(code),
+      });
+      assert.equal(recBad.status, 400);
+      assert.equal(JSON.parse(recBad.body).error, "bad");
+    }
+    // either route now reports locked — even with the correct code
+    const wallLocked = await postJson(s.publicUrl, "/api/recover/check", {
+      email: EMAIL,
+      code,
+      token: f.token,
+    });
+    assert.equal(wallLocked.status, 429);
+    assert.equal(JSON.parse(wallLocked.body).error, "locked");
+    const recLocked = await postJson(s.publicUrl, "/api/recover/check", { email: EMAIL, code });
+    assert.equal(recLocked.status, 429);
+    assert.equal(JSON.parse(recLocked.body).error, "locked");
   });
 });
 

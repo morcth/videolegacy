@@ -23,10 +23,14 @@ import {
   ANNUAL_REMINDER_LAST_SENT_KEY,
   BACKUP_LAST_DAY_KEY,
   DIGEST_LAST_SENT_KEY,
+  TELEGRAM_TIMEOUT_MS,
   createMailer,
   createNotify,
   digestSentOn,
+  isDigestConfigured,
   isMondayDigestDue,
+  noteDigestUnconfiguredOnce,
+  recordRcloneMissingOnce,
   type FetchLike,
   type Mailer,
   type MailMessage,
@@ -309,6 +313,8 @@ test("createMailer: unconfigured empty SMTP returns a configured:false no-op; co
     port: 587,
     secure: false,
     auth: { user: "user", pass: "pass" },
+    connectionTimeout: 10_000,
+    socketTimeout: 30_000,
   });
   await mailer.send({ to: "josh@example.test", subject: "Subject", text: "Body" });
   assert.deepEqual(sentMessage, {
@@ -387,7 +393,7 @@ test("Task 8's identity records code-sent / code-completed events that the diges
     identity.issueCode("mom@example.com");
     assert.equal(codes.length, 2);
     const result = identity.checkCode("mom@example.com", codes[codes.length - 1].code);
-    assert.ok(typeof result === "object" && "url" in result, "code completed");
+    assert.ok(typeof result === "object" && result !== null, "code completed");
 
     await h.notify.sendDigest();
     assert.equal(h.sent.length, 1);
@@ -562,7 +568,7 @@ test("digest fixture renders people, 60+ marker, stuck staging, open delete requ
       assert.match(text, /requeued-stuck: 1/);
       assert.match(text, /requeued-retry: 1/);
       assert.match(text, /rclone-missing/);
-      assert.match(text, /tunnel: none recorded/);
+      assert.match(text, /tunnel: external monitor — not recorded in-app/);
 
       // Annual reminder: never sent → included.
       assert.match(text, /Archive-account sign-in reminder:.*sign into the archive account/i);
@@ -821,6 +827,80 @@ test("index.ts uses the day-deduped reconcile-failed recorder and backup-failure
   assert.match(indexSrc, /recordReconcileFailureOnce\(/);
 });
 
+test("sendDigest returns honest sent:false with a reason on same-day repeat; force bypasses the marker", async () => {
+  const clock = new FakeClock(MONDAY_8);
+  await withNotify(
+    async (h) => {
+      const first = await h.notify.sendDigest();
+      assert.deepEqual(first, { sent: true });
+      assert.equal(h.sent.length, 1);
+      const second = await h.notify.sendDigest();
+      assert.deepEqual(second, { sent: false, reason: "already-sent-today" });
+      assert.equal(h.sent.length, 1, "non-force same-day repeat is skipped");
+      const forced = await h.notify.sendDigest({ force: true });
+      assert.deepEqual(forced, { sent: true });
+      assert.equal(h.sent.length, 2, "force sends despite today's marker");
+      assert.equal(h.db.getSystemState(DIGEST_LAST_SENT_KEY), iso(MONDAY_8));
+    },
+    { clock },
+  );
+});
+
+test("annual reminder marker updates only when the reminder line was actually included", async () => {
+  const clock = new FakeClock(MONDAY_8);
+  await withNotify(
+    async (h) => {
+      await h.notify.sendDigest();
+      assert.match(h.sent[0].text, /Archive-account sign-in reminder:/);
+      assert.equal(h.db.getSystemState(ANNUAL_REMINDER_LAST_SENT_KEY), iso(MONDAY_8));
+
+      // Next day: still within 350 days, so the line is absent and the
+      // marker must not be refreshed (honest once-a-year).
+      clock.advance(DAY_MS);
+      await h.notify.sendDigest({ force: true });
+      assert.equal(h.sent.length, 2);
+      assert.ok(!/Archive-account sign-in reminder:/.test(h.sent[1].text));
+      assert.equal(h.db.getSystemState(ANNUAL_REMINDER_LAST_SENT_KEY), iso(MONDAY_8));
+    },
+    { clock },
+  );
+});
+
+test("rclone-missing boot event is day-deduped via a system_state marker", async () => {
+  await withNotify(async (h) => {
+    recordRcloneMissingOnce(h.db, "2026-12-14", "rclone is not available", iso(MONDAY_8));
+    recordRcloneMissingOnce(h.db, "2026-12-14", "rclone is not available", iso(MONDAY_8 + 60_000));
+    const count = () =>
+      h.db.listSystemEvents().filter((e) => e.kind === "rclone-missing").length;
+    assert.equal(count(), 1, "same local day records one rclone-missing event");
+    recordRcloneMissingOnce(h.db, "2026-12-15", "rclone is not available", iso(MONDAY_8 + DAY_MS));
+    assert.equal(count(), 2, "a new local day records a new event");
+  });
+});
+
+test("unconfigured weekly digest skip logs once per day (retry-when-configured stays open) and index wires both dedupes", async () => {
+  await withNotify(async (h) => {
+    const logs: string[] = [];
+    noteDigestUnconfiguredOnce(h.db, "2026-12-14", (line) => logs.push(line));
+    noteDigestUnconfiguredOnce(h.db, "2026-12-14", (line) => logs.push(line));
+    noteDigestUnconfiguredOnce(h.db, "2026-12-14", (line) => logs.push(line));
+    assert.equal(logs.length, 1, "one skip log per local day, not once per minute");
+    assert.equal(digestSentOn(h.db, MONDAY_8), false, "digest marker stays unset for retry-when-configured");
+    noteDigestUnconfiguredOnce(h.db, "2026-12-15", (line) => logs.push(line));
+    assert.equal(logs.length, 2, "next local day logs once again");
+
+    assert.equal(
+      isDigestConfigured({ ...h.cfg, smtp: { ...h.cfg.smtp, to: "" } }),
+      false,
+      "no recipient = unconfigured",
+    );
+    assert.equal(isDigestConfigured(h.cfg), true);
+  });
+  const indexSrc = readFileSync(join(repoRoot, "server/src/index.ts"), "utf8");
+  assert.match(indexSrc, /recordRcloneMissingOnce\(/);
+  assert.match(indexSrc, /noteDigestUnconfiguredOnce\(/);
+});
+
 // ---------------------------------------------------------------------------
 // Annual reminder: >350-day trigger, not re-sent before; digest idempotence.
 // ---------------------------------------------------------------------------
@@ -942,6 +1022,29 @@ test("pingTelegram rejects clearly when telegram config is missing, and on a non
       fetch: async () => ({ ok: false, status: 500 }),
     });
     await assert.rejects(() => notify.pingTelegram("hello"), /500/);
+  });
+});
+
+test("pingTelegram carries AbortSignal.timeout and rejects a hanging fetch within an injected short timeout", async () => {
+  assert.equal(TELEGRAM_TIMEOUT_MS, 10_000);
+  await withNotify(async (h) => {
+    let sawSignal: unknown = null;
+    const notify = createNotify({
+      db: h.db,
+      cfg: h.cfg,
+      clock: h.clock,
+      mailer: { configured: true, async send() {} },
+      telegramTimeoutMs: 25,
+      fetch: (_url, init) =>
+        new Promise((_resolve, reject) => {
+          sawSignal = init?.signal ?? null;
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new Error("aborted")));
+        }),
+    });
+    const started = Date.now();
+    await assert.rejects(() => notify.pingTelegram("hello"), /abort|timeout|signal/i);
+    assert.ok(Date.now() - started < 1_000, "the hanging fetch rejects within the short timeout");
+    assert.ok(sawSignal instanceof AbortSignal, "pingTelegram supplies an AbortSignal");
   });
 });
 

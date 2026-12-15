@@ -1,7 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { createUploadQueue, defaultBackoffMs, defaultSha256Hex } from "../upload-queue.js";
+import {
+  BATCH_BYTES,
+  BATCH_INTERVAL_MS,
+  createUploadQueue,
+  defaultBackoffMs,
+  defaultSha256Hex,
+} from "../upload-queue.js";
 
 const MB = 1024 * 1024;
 const MAX_BATCH = 15 * MB; // I5 — request bodies ≤ 15 MB (server + Cloudflare ceiling)
@@ -106,7 +112,11 @@ function makePost(script = []) {
     if (typeof step === "function") step = await step(call);
     const resp = step === undefined ? ok(call) : await step;
     if (resp && resp.reject) throw new Error(String(resp.reject));
-    return { status: resp.status, nextOffset: resp.nextOffset };
+    return {
+      status: resp.status,
+      nextOffset: resp.nextOffset,
+      ...(resp.error === undefined ? {} : { error: resp.error }),
+    };
   };
   return { post, calls };
 }
@@ -120,9 +130,14 @@ function makeQueue({
   post,
   sha = fastSha,
   onOverflow = () => {},
+  onDailyLimit = () => {},
   backoffMs = () => 0,
   capBytes = CAP,
   maxBatchBytes = MAX_BATCH,
+  // Existing behavior tests opt out of the production 3 s / 1 MB cadence
+  // and drain immediately; cadence tests below pass explicit values.
+  batchIntervalMs = 0,
+  batchBytes = BATCH_BYTES,
 }) {
   return createUploadQueue({
     post,
@@ -130,8 +145,11 @@ function makeQueue({
     maxBatchBytes,
     capBytes,
     onOverflow,
+    onDailyLimit,
     backoffMs,
     sha256Hex: sha,
+    batchIntervalMs,
+    batchBytes,
   });
 }
 
@@ -140,6 +158,105 @@ test("defaultBackoffMs is 1, 2, 5, 10 s then capped at 30 s", () => {
     [0, 1, 2, 3, 4, 5, 6, 7, 1000].map(defaultBackoffMs),
     [1000, 1000, 2000, 5000, 10000, 30000, 30000, 30000, 30000],
   );
+});
+
+test("cadence constants: 3 s interval and ~1 MB batch threshold (≈20 chunk POSTs + 4 heartbeats/min)", () => {
+  assert.equal(BATCH_INTERVAL_MS, 3000);
+  assert.equal(BATCH_BYTES, 1024 * 1024);
+});
+
+test("batch cadence holds small chunks until the interval, then posts them together", async () => {
+  const g = gate();
+  const { post, calls } = makePost([gatedOk(g)]);
+  const queue = makeQueue({ post, batchIntervalMs: 60, batchBytes: MB });
+  const a = pattern(1024, 1);
+  const b = pattern(2048, 2);
+  const c = pattern(512, 3);
+  queue.push(new Blob([a]));
+  queue.push(new Blob([b]));
+  queue.push(new Blob([c]));
+  await settle(20);
+  assert.equal(calls.length, 0, "nothing posts before the cadence interval or byte threshold");
+  await settle(100);
+  assert.equal(calls.length, 1, "one batched POST after the interval");
+  g.release();
+  await queue.flush();
+  assert.equal(calls.length, 1);
+  assert.ok(bytesEqual(calls[0].bytes, concat([a, b, c])));
+});
+
+test("batch cadence posts early when the byte threshold is reached", async () => {
+  const g = gate();
+  const { post, calls } = makePost([gatedOk(g)]);
+  const queue = makeQueue({ post, batchIntervalMs: 10_000, batchBytes: 1024 });
+  const a = pattern(600, 1);
+  const b = pattern(600, 2);
+  queue.push(new Blob([a]));
+  await settle(20);
+  assert.equal(calls.length, 0, "below the threshold: waiting for the long interval");
+  queue.push(new Blob([b])); // crosses 1024 bytes → immediate send
+  await settle(20);
+  assert.equal(calls.length, 1, "crossing the byte threshold posts without waiting 10 s");
+  g.release();
+  await queue.flush();
+  assert.ok(bytesEqual(calls[0].bytes, concat([a, b])));
+});
+
+test("flush() bypasses the cadence immediately", async () => {
+  const { post, calls } = makePost();
+  const queue = makeQueue({ post, batchIntervalMs: 10_000, batchBytes: MB });
+  queue.push(new Blob([pattern(2048, 1)]));
+  const started = Date.now();
+  await queue.flush();
+  assert.ok(Date.now() - started < 1000, "flush must not wait out the 10 s cadence");
+  assert.equal(calls.length, 1);
+});
+
+test("429 daily-cap marker stops the queue and invokes onDailyLimit instead of retrying", async () => {
+  let dailyLimitCalls = 0;
+  let backoffCalls = 0;
+  const { post, calls } = makePost([
+    { status: 429, nextOffset: 0, error: "daily-cap" },
+  ]);
+  const queue = makeQueue({
+    post,
+    onDailyLimit: () => {
+      dailyLimitCalls += 1;
+    },
+    backoffMs: (attempt) => {
+      backoffCalls += 1;
+      return 0;
+    },
+  });
+  const chunk = pattern(4096, 4);
+  queue.push(new Blob([chunk]));
+  await queue.flush();
+  assert.equal(calls.length, 1, "no retry after the daily-cap marker");
+  assert.equal(backoffCalls, 0, "the daily cap is not treated as transient overload");
+  assert.equal(dailyLimitCalls, 1, "page is told about the daily cap");
+  assert.equal(queue.bufferedBytes(), 0);
+  queue.push(new Blob([pattern(512, 5)]));
+  await settle();
+  assert.equal(calls.length, 1, "no further POSTs after the daily cap");
+});
+
+test("plain 429 overload still retries with backoff (daily-cap marker is distinguishable)", async () => {
+  const attempts = [];
+  const { post, calls } = makePost([
+    { status: 429, nextOffset: 0 },
+    { status: 200, nextOffset: 4096 },
+  ]);
+  const queue = makeQueue({
+    post,
+    backoffMs: (a) => {
+      attempts.push(a);
+      return 0;
+    },
+  });
+  queue.push(new Blob([pattern(4096, 6)]));
+  await queue.flush();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(attempts, [1]);
 });
 
 test("defaultSha256Hex returns the lowercase hex digest the server compares", async () => {

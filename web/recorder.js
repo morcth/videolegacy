@@ -34,14 +34,14 @@
  *     internet paused — we saved N minutes").
  *  3. the heartbeat + interruption flow that finalizes the take.
  *
- * Rate-limit note (Task 5 carry-forward, re-checked): continuous drain
- * is ~60 chunk-POSTs/min + 4 heartbeats/min against a 60/min bucket —
- * the wrapper does NOTHING extra about this by design; the queue's
- * 429-retry backoff self-throttles (batches grow during backoff, so
- * throughput recovers below the limit), which is the sanctioned
- * behavior. Bucket sizing behind the tunnel is Task 13's ingress
- * decision; nothing here can improve on it without duplicating the
- * limiter client-side.
+ * Rate-limit note (final-review fix): the server keys take-scoped routes
+ * by `take|<takeId>|<ip>` (60/min per take), and the upload queue batches
+ * by cadence — at most every ~3 s or ~1 MiB via the upload-queue
+ * constants BATCH_INTERVAL_MS / BATCH_BYTES — so one recorder posts ≈ 20
+ * chunk requests + 4 heartbeats/min. A 429 from the daily byte cap carries
+ * the distinguishable `{"error":"daily-cap"}` marker and the queue maps it
+ * to the daily-limit copy; plain 429 overload still backs off and retries.
+ * pagehide flushes the queue before sending its keepalive finish.
  *
  * Plain JavaScript + JSDoc, ES module, no build step. The token comes
  * from the page URL: this script is only served under `/r/:token`, and
@@ -95,6 +95,18 @@ const STILL_SAVING_THRESHOLD_BYTES = 3 * 1024 * 1024;
 
 /** finish's durationMs must be a positive number; a sub-second take floors here. */
 const MIN_FINISH_DURATION_MS = 1_000;
+
+/** The server's pinned daily-limit copy (mapped from the 429 daily-cap marker). */
+export const DAILY_LIMIT_COPY = "You've recorded a lot today — please continue tomorrow.";
+
+/**
+ * pagehide bounds (spec §6.3 order 6 + goal 3): wait this long for the
+ * recorder's final dataavailable/stop, then this long for queue.flush().
+ * Only when both resolve do we send the keepalive finish; otherwise we
+ * send NO finish, leaving the take open for the reload banner / backstop.
+ */
+export const PAGEHIDE_STOP_TIMEOUT_MS = 2_000;
+export const PAGEHIDE_FLUSH_TIMEOUT_MS = 5_000;
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
@@ -202,7 +214,7 @@ export function bannerLine(minutes) {
  * dropped) and never on the backstop/410 path, where §6.2 says "the
  * screen says how many minutes were saved, full stop, without the claim."
  *
- * @param {{reason: "interrupted" | "network" | "gone", minutes: number, flushed: boolean}} opts
+ * @param {{reason: "interrupted" | "network" | "gone" | "limit", minutes: number, flushed: boolean}} opts
  * @returns {{title: string, detail: string, nothingLost: boolean}}
  */
 export function interruptedCopy({ reason, minutes, flushed }) {
@@ -211,6 +223,9 @@ export function interruptedCopy({ reason, minutes, flushed }) {
   let detail;
   if (reason === "network") {
     title = "Your internet paused";
+    detail = `We saved ${savedCountText(m)}.`;
+  } else if (reason === "limit") {
+    title = DAILY_LIMIT_COPY;
     detail = `We saved ${savedCountText(m)}.`;
   } else if (reason === "gone") {
     title = "Your recording stopped early";
@@ -325,6 +340,29 @@ export function estimateDurationMs(bytes, kind) {
 export function parseToken(pathname) {
   const match = /^\/r\/([^/]+)$/.exec(pathname);
   return match === null ? null : match[1];
+}
+
+/**
+ * A compact device descriptor derived from the browser's navigator
+ * (platform + browser family only, ≤120 chars) for the spec §6.5 sidecar's
+ * `device` field. Pure/injectable so Node tests can pin it.
+ *
+ * @param {{userAgent?: string, platform?: string, userAgentData?: {platform?: string}} | null | undefined} nav
+ * @returns {string}
+ */
+export function deviceDescriptor(nav) {
+  const ua = typeof nav?.userAgent === "string" ? nav.userAgent : "";
+  let browser = "Browser";
+  if (/Edg\//.test(ua)) browser = "Edge";
+  else if (/OPR\//.test(ua)) browser = "Opera";
+  else if (/Firefox\//.test(ua)) browser = "Firefox";
+  else if (/Chrome\//.test(ua)) browser = "Chrome";
+  else if (/Safari\//.test(ua)) browser = "Safari";
+  const platform =
+    (typeof nav?.userAgentData?.platform === "string" && nav.userAgentData.platform.trim()) ||
+    (typeof nav?.platform === "string" && nav.platform.trim()) ||
+    "Unknown";
+  return `${platform} · ${browser}`.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 120);
 }
 
 /**
@@ -535,6 +573,18 @@ export function createChunkPost(opts = {}) {
         return { status: res.status, nextOffset };
       }
       // 429 / 413 / 5xx / odd — the queue classifies; no offset to report.
+      // A 429 may carry the daily-cap marker JSON so the queue can map it
+      // to the daily-limit copy instead of the transient-overload path.
+      if (res.status === 429) {
+        try {
+          const parsed = text === "" ? null : JSON.parse(text);
+          if (parsed !== null && typeof parsed === "object" && typeof parsed.error === "string") {
+            return { status: res.status, nextOffset: 0, error: parsed.error };
+          }
+        } catch {
+          // plain-text overload body — no marker
+        }
+      }
       return { status: res.status, nextOffset: 0 };
     } finally {
       clearTimeout(timer);
@@ -586,6 +636,8 @@ export function createRecorderPage(deps = {}) {
   let bannerTake = null;
   /** In-flight guard for the recovery buttons — a double-tap must not burn attempts. */
   let recoverBusy = false;
+  /** Whether the verify screen is the second-device wall (live token) or voluntary recovery. */
+  let verifyWalled = false;
   /** In-flight guard for the saved screen's delete-request button. */
   let deleteRequestBusy = false;
   /** The take shown on the saved screen (the delete request's target). */
@@ -604,6 +656,8 @@ export function createRecorderPage(deps = {}) {
   let overflowed = false;
   let concluded = false;
   let warnedAtCap = false;
+  /** Set synchronously before getUserMedia so a double-tap cannot start two takes. */
+  let preparing = false;
 
   let heartbeatTimer = null;
   let elapsedTimer = null;
@@ -753,6 +807,7 @@ export function createRecorderPage(deps = {}) {
    * @param {boolean} walled
    */
   function showVerify(walled) {
+    verifyWalled = walled;
     el("verify-subtitle").textContent = walled
       ? "We haven't seen this device before."
       : "We can email you a code for this page.";
@@ -812,9 +867,10 @@ export function createRecorderPage(deps = {}) {
     recoverBusy = true;
     let res;
     try {
+      const payload = verifyWalled && token !== null ? { email, code, token } : { email, code };
       res = await fetchJson("/api/recover/check", {
         method: "POST",
-        body: JSON.stringify({ email, code }),
+        body: JSON.stringify(payload),
       });
     } catch {
       showRecoverError("We couldn't reach the story saver — please try again.");
@@ -823,9 +879,16 @@ export function createRecorderPage(deps = {}) {
       recoverBusy = false;
     }
     if (res.status === 200 && res.json !== null && typeof res.json.url === "string") {
-      // The page is the person's again — the fresh link, on this device.
-      // replace(): the old URL is dead; the Back button should not offer it.
+      // Tokenless recovery: the page is the person's again — the fresh
+      // link, on this device. replace(): the old URL is dead; the Back
+      // button should not offer it.
       win.location.replace(res.json.url);
+      return;
+    }
+    if (res.status === 200 && res.json !== null && res.json.ok === true) {
+      // Wall verification: the CURRENT link is still live and this device
+      // is now remembered — reload the same /r/:token, now past the gate.
+      win.location.reload();
       return;
     }
     if (res.status === 429) {
@@ -922,51 +985,60 @@ export function createRecorderPage(deps = {}) {
    * @param {"video" | "voice"} k
    */
   async function startRecording(k) {
-    if (recorder !== null) return; // already recording — double-tap guard
-    const chosenMime = pickMime(k, probe);
-    if (chosenMime === null) {
-      // §6.7: no supported mime on this device — plain-language page
-      showState("below-floor");
-      return;
-    }
-    let localStream;
+    if (preparing || recorder !== null) return; // already preparing/recording — double-tap guard
+    preparing = true;
+    el("record-video").disabled = true;
+    el("record-voice").disabled = true;
     try {
-      localStream = await mediaDevices.getUserMedia(captureConstraints(k));
-    } catch (err) {
-      showCaptureFailure(err, k);
-      return;
-    }
-    let takeIdFromServer;
-    try {
-      const res = await fetchJson("/api/takes", {
-        method: "POST",
-        body: JSON.stringify({ token, kind: k }),
-      });
-      if (res.status === 201 && res.json !== null && typeof res.json.takeId === "string") {
-        takeIdFromServer = res.json.takeId;
-      } else {
-        stopTracks(localStream);
-        showCreateFailure(res);
+      const chosenMime = pickMime(k, probe);
+      if (chosenMime === null) {
+        // §6.7: no supported mime on this device — plain-language page
+        showState("below-floor");
         return;
       }
-    } catch {
-      stopTracks(localStream);
-      showCreateFailure(null);
-      return;
+      let localStream;
+      try {
+        localStream = await mediaDevices.getUserMedia(captureConstraints(k));
+      } catch (err) {
+        showCaptureFailure(err, k);
+        return;
+      }
+      let takeIdFromServer;
+      try {
+        const res = await fetchJson("/api/takes", {
+          method: "POST",
+          body: JSON.stringify({ token, kind: k, device: deviceDescriptor(win?.navigator) }),
+        });
+        if (res.status === 201 && res.json !== null && typeof res.json.takeId === "string") {
+          takeIdFromServer = res.json.takeId;
+        } else {
+          stopTracks(localStream);
+          showCreateFailure(res);
+          return;
+        }
+      } catch {
+        stopTracks(localStream);
+        showCreateFailure(null);
+        return;
+      }
+      let rec;
+      try {
+        rec = new MediaRecorderCtor(localStream, recorderOptions(k, chosenMime));
+      } catch {
+        // a device that can't construct the recorder for the probed mime:
+        // nothing is recording — stop the tracks, close the orphaned take,
+        // and say so plainly
+        stopTracks(localStream);
+        finishOrphanedTake(takeIdFromServer, chosenMime);
+        showError("We couldn't start the recording — please try again, or ask Josh for help.");
+        return;
+      }
+      beginTake(k, chosenMime, localStream, takeIdFromServer, rec);
+    } finally {
+      preparing = false;
+      el("record-video").disabled = false;
+      el("record-voice").disabled = false;
     }
-    let rec;
-    try {
-      rec = new MediaRecorderCtor(localStream, recorderOptions(k, chosenMime));
-    } catch {
-      // a device that can't construct the recorder for the probed mime:
-      // nothing is recording — stop the tracks, close the orphaned take,
-      // and say so plainly
-      stopTracks(localStream);
-      finishOrphanedTake(takeIdFromServer, chosenMime);
-      showError("We couldn't start the recording — please try again, or ask Josh for help.");
-      return;
-    }
-    beginTake(k, chosenMime, localStream, takeIdFromServer, rec);
   }
 
   /**
@@ -1048,6 +1120,9 @@ export function createRecorderPage(deps = {}) {
       onOverflow: () => {
         overflowed = true;
         void conclude({ interrupted: true, reason: "network" });
+      },
+      onDailyLimit: () => {
+        void conclude({ interrupted: true, reason: "limit" });
       },
       sha256Hex: defaultSha256Hex,
     });
@@ -1352,14 +1427,42 @@ export function createRecorderPage(deps = {}) {
 
   // -- concluding a take ------------------------------------------------------
 
+  // -- concluding a take ------------------------------------------------------
+
+  /** Resolve true if promise settles before ms, false on timeout (never rejects). */
+  function withTimeout(promise, ms) {
+    return new Promise((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        resolve(false);
+      }, ms);
+      Promise.resolve(promise).then(
+        () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(true);
+        },
+        () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(true);
+        },
+      );
+    });
+  }
+
   /**
    * The one funnel for every way a take ends — the stop button, the
    * 60-minute cap, track.onended, recorder.onerror, pagehide, the queue's
-   * overflow, and the heartbeat's 410. Re-entrant-safe (first caller
-   * wins); heartbeats stop here, which is what arms the server's 30-min
-   * backstop as the bound on a stuck flush.
+   * overflow, the daily cap, and the heartbeat's 410. Re-entrant-safe
+   * (first caller wins); heartbeats stop here, which is what arms the
+   * server's 30-min backstop as the bound on a stuck flush.
    *
-   * @param {{interrupted: boolean, reason: "finished" | "cap" | "interrupted" | "network" | "gone",
+   * @param {{interrupted: boolean, reason: "finished" | "cap" | "interrupted" | "network" | "gone" | "limit",
    *   savedBytes?: number, pagehide?: boolean}} opts
    */
   async function conclude(opts) {
@@ -1377,16 +1480,49 @@ export function createRecorderPage(deps = {}) {
     recorder.onerror = null;
     for (const track of stream.getTracks()) track.onended = null;
 
+    /**
+     * Stop the recorder and wait for its final chunk (dataavailable
+     * precedes onstop — the closing moov atom for MP4 rides there).
+     * Bounded for pagehide; the normal UI path stays unbounded (a bound
+     * raced against onstop would flush a moov-less file; MediaRecorder
+     * guarantees the stop event).
+     */
+    const stopRecorderBounded = (timeoutMs) =>
+      new Promise((resolve) => {
+        let settled = false;
+        let timer = null;
+        const finish = (ok) => {
+          if (settled) return;
+          settled = true;
+          if (timer !== null) clearTimeout(timer);
+          resolve(ok);
+        };
+        recorder.onstop = () => finish(true);
+        if (recorder.state === "inactive") {
+          finish(true);
+          return;
+        }
+        if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+          timer = setTimeout(() => finish(false), timeoutMs);
+        }
+        try {
+          recorder.stop();
+        } catch {
+          finish(true);
+        }
+      });
+
     if (pagehide) {
-      // The page is dying — best effort only: stop capture (the final
-      // chunk lands if it can) and finalize with a keepalive request,
-      // which survives the page. No UI: the next load's banner/history
-      // states what was actually saved (§6.7).
-      try {
-        if (recorder.state !== "inactive") recorder.stop();
-      } catch {
-        // already gone
-      }
+      // The page is dying; no UI (the next load's banner/history states
+      // what was saved). Same order as the normal path, bounded: stop →
+      // await the final chunk → flush every queued byte. Send the
+      // keepalive finish ONLY after the flush resolves; if either bound
+      // expires, send NO finish — the take stays open and the reload
+      // banner / backstop finalizes from whatever landed intact.
+      const stopped = await stopRecorderBounded(PAGEHIDE_STOP_TIMEOUT_MS);
+      if (!stopped) return;
+      const flushed = await withTimeout(queue.flush(), PAGEHIDE_FLUSH_TIMEOUT_MS);
+      if (!flushed) return;
       void fetchJson(`/api/takes/${takeId}/finish`, {
         method: "POST",
         body: JSON.stringify({ durationMs: Math.max(MIN_FINISH_DURATION_MS, elapsed), mime }),
@@ -1395,27 +1531,7 @@ export function createRecorderPage(deps = {}) {
       return;
     }
 
-    // Stop the recorder and wait for its final chunk to reach the queue
-    // (dataavailable precedes the stop event — and for MP4 the closing
-    // moov atom rides in that final chunk, so it must be flushed).
-    // Deliberately UNBOUNDED: a bound that raced onstop and proceeded
-    // anyway would flush before the final chunk lands — for MP4 that is
-    // a moov-less, unplayable file, i.e. a corrupted take; the
-    // MediaRecorder spec guarantees stop()'s events fire after stop(),
-    // so the pathological never-onstop case costs a dead screen while
-    // the data stays safe server-side and a reload recovers — the bound
-    // is the worse trade.
-    await new Promise((resolve) => {
-      recorder.onstop = () => resolve();
-      if (recorder.state === "inactive") resolve();
-      else {
-        try {
-          recorder.stop();
-        } catch {
-          resolve();
-        }
-      }
-    });
+    await stopRecorderBounded(Infinity);
     for (const track of stream.getTracks()) track.stop();
     el("preview").srcObject = null;
 
@@ -1566,7 +1682,7 @@ export function createRecorderPage(deps = {}) {
    * The interrupted variant of State 3 (§6.2/§6.7). "Nothing was lost" is
    * rendered only when interruptedCopy says so.
    *
-   * @param {"interrupted" | "network" | "gone"} reason
+   * @param {"interrupted" | "network" | "gone" | "limit"} reason
    * @param {number} minutes
    * @param {boolean} flushed
    */
@@ -1621,6 +1737,18 @@ export function createRecorderPage(deps = {}) {
   }
 
   // -- page lifecycle -----------------------------------------------------------
+
+  /**
+   * beforeunload fires earlier than pagehide in Chromium; starting the same
+   * bounded conclude core there gives MediaRecorder's stop event and the
+   * queue flush a chance to dispatch before teardown. pagehide remains the
+   * fallback for browsers/events that skip beforeunload; conclude is
+   * re-entrant-safe so only the first trigger runs.
+   */
+  function onBeforeUnload() {
+    if (recorder === null || concluded) return;
+    void conclude({ interrupted: true, reason: "interrupted", pagehide: true });
+  }
 
   function onPageHide() {
     if (recorder === null || concluded) return;
@@ -1697,6 +1825,7 @@ export function createRecorderPage(deps = {}) {
   async function boot() {
     wireStaticButtons();
     wireWaveformProbe();
+    win.addEventListener("beforeunload", onBeforeUnload);
     win.addEventListener("pagehide", onPageHide);
     win.addEventListener("pageshow", onPageShow);
     doc.addEventListener("visibilitychange", onVisibilityChange);

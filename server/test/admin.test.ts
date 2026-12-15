@@ -25,23 +25,27 @@ const TOO_MANY_BODY = "Too many requests right now — please wait a minute.";
 interface FakeNotify {
   pings: string[];
   digestCalls: number;
+  digestForceArgs: Array<{ force?: boolean } | undefined>;
   failPing?: boolean;
   pingTelegram(text: string): Promise<void>;
-  sendDigest(): Promise<void>;
+  sendDigest(opts?: { force?: boolean }): Promise<{ sent: true } | { sent: false; reason: string }>;
 }
 
 function makeNotify(): FakeNotify {
   const n: FakeNotify = {
     pings: [],
     digestCalls: 0,
+    digestForceArgs: [],
     async pingTelegram(text: string) {
       n.pings.push(text);
       if (n.failPing === true) {
         throw new Error("telegram down");
       }
     },
-    async sendDigest() {
+    async sendDigest(opts?: { force?: boolean }) {
       n.digestCalls += 1;
+      n.digestForceArgs.push(opts);
+      return { sent: true };
     },
   };
   return n;
@@ -395,6 +399,25 @@ test("delete request: a handled request is reopened by a later tap (new open row
   });
 });
 
+test("delete-request confirmation never waits on a hanging Telegram ping (fire-and-forget)", async () => {
+  await withFixture(async (f) => {
+    seedTake(f.dir, { id: "takePingHang0001", personId: f.person.id, status: "saved" });
+    f.notify.pingTelegram = () => new Promise<void>(() => {});
+    const started = Date.now();
+    const res = await call(
+      `${f.publicUrl}/api/takes/takePingHang0001/delete-request`,
+      { method: "POST" },
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.body, DELETE_REQUEST_COPY);
+    assert.ok(Date.now() - started < 1_000, "response must not await Telegram");
+    assert.equal(
+      rawRows(f.dbPath, "SELECT id FROM delete_requests WHERE take_id = ?", "takePingHang0001").length,
+      1,
+    );
+  });
+});
+
 test("delete request: a Telegram failure still records the row and answers with the confirmation copy", async () => {
   await withFixture(async (f) => {
     f.notify.failPing = true;
@@ -412,7 +435,7 @@ test("delete request: a Telegram failure still records the row and answers with 
   });
 });
 
-test("delete request joins the tokenless per-IP rate bucket (61st request → 429)", async () => {
+test("delete request rides its take-scoped rate bucket (61st request → 429)", async () => {
   await withFixture(async (f) => {
     seedTake(f.dir, { id: "takeRate0000001", personId: f.person.id, status: "saved" });
     let last = null as Reply | null;
@@ -511,6 +534,13 @@ test("admin page: correct token serves string-built HTML (no framework, no crede
     for (const section of ["People", "Takes", "Staging", "Recovery", "Delete requests", "Tunables", "Digest"]) {
       assert.ok(res.body.toLowerCase().includes(section.toLowerCase()), `admin page lacks ${section}`);
     }
+    // Distinct revoke-only control next to the existing Revoke & reissue
+    assert.match(res.body, /data-revoke="' \+ esc\(p\.id\) \+ '">Revoke<\/button>/);
+    assert.ok(res.body.includes("Revoke &amp; reissue"), "Revoke & reissue stays distinct");
+    assert.ok(
+      res.body.includes("Send now (bypasses today's marker)"),
+      "digest button copy matches its force semantics",
+    );
   });
 });
 
@@ -540,6 +570,43 @@ test("admin people: list shows the roster; add person returns a working /r/ URL"
     assert.ok(stored !== null && "person" in stored && stored.person.name === "Grandma");
     const page = await call(`${f.publicUrl}/r/${newToken}`);
     assert.equal(page.status, 200);
+  });
+});
+
+test("admin add person rejects unsafe path-segment names honestly", async () => {
+  await withFixture(async (f) => {
+    const before = (await call(`${f.adminUrl}/api/people`, { token: ADMIN_TOKEN })).json() as {
+      people: unknown[];
+    };
+    for (const name of [
+      "../evil",
+      "a/b",
+      "a\\b",
+      "..",
+      ".",
+      ".hidden",
+      "trailing.",
+      "bad\u0000name",
+      "bad\nname",
+      "bad\tname",
+    ]) {
+      const res = await call(`${f.adminUrl}/api/people`, {
+        method: "POST",
+        token: ADMIN_TOKEN,
+        body: { name },
+      });
+      assert.equal(res.status, 400, `expected unsafe name ${JSON.stringify(name)} to be rejected`);
+      const payload = res.json() as { error?: string };
+      assert.match(
+        payload.error ?? "",
+        /name.*(slash|dot|control)|slash|dot|control/i,
+        `honest error copy expected, got: ${JSON.stringify(payload)}`,
+      );
+    }
+    const after = (await call(`${f.adminUrl}/api/people`, { token: ADMIN_TOKEN })).json() as {
+      people: unknown[];
+    };
+    assert.equal(after.people.length, before.people.length, "no rejected person was written");
   });
 });
 
@@ -867,14 +934,30 @@ test("admin lists recovery attempts with failed ones marked", async () => {
   });
 });
 
-test("admin resend digest calls the self-idempotent sendDigest", async () => {
+test("admin resend digest: non-force reports sent:false honestly; force:true bypasses today's marker and sends", async () => {
   await withFixture(async (f) => {
-    const res = await call(`${f.adminUrl}/api/digest/resend`, {
+    f.notify.sendDigest = async (opts) => {
+      f.notify.digestForceArgs.push(opts);
+      return opts?.force === true
+        ? { sent: true }
+        : { sent: false, reason: "already-sent-today" };
+    };
+    const nonForce = await call(`${f.adminUrl}/api/digest/resend`, {
       method: "POST",
       token: ADMIN_TOKEN,
     });
-    assert.equal(res.status, 200);
-    assert.equal(f.notify.digestCalls, 1);
+    assert.equal(nonForce.status, 200);
+    assert.deepEqual(nonForce.json(), { sent: false, reason: "already-sent-today" });
+    const forced = await call(`${f.adminUrl}/api/digest/resend`, {
+      method: "POST",
+      token: ADMIN_TOKEN,
+      body: { force: true },
+    });
+    assert.equal(forced.status, 200);
+    assert.deepEqual(forced.json(), { sent: true });
+    assert.equal(f.notify.digestForceArgs.length, 2);
+    assert.notEqual(f.notify.digestForceArgs[0]?.force, true);
+    assert.equal(f.notify.digestForceArgs[1]?.force, true);
   });
 });
 

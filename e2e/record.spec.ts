@@ -5,14 +5,16 @@
  * and mic; MediaRecorder produces a real container, so ffprobe verifies
  * the take file the way the Task-9 pipeline will.
  *
- * Six specs — the plan's Task 7 three, the two pilot findings, and the
- * identity-ladder wall:
+ * Eight specs — the plan's Task 7 three, the two pilot findings, the
+ * identity-ladder wall, the final-review unload/double-tap spec, and the
+ * admin browser smoke:
  *
  *  1. full flow — greeting → 3 s recording → stop → chunked PUTs ≤ 15 MB
  *     (I5) → one intact file under <dataDir>/takes/ (ffprobe: valid
- *     container, duration ≥ 2 s) → the saved screen;
- *  2. reload mid-recording → §6.7's tab-discard banner offering the
- *     still-open take ("We saved N minutes from earlier", bytes > 0);
+ *     container, duration ≥ 2 s) → the saved screen → saved terminal;
+ *  2. offline context close mid-recording (finish never lands) → §6.7's
+ *     tab-discard banner offering the still-open take ("We saved N minutes
+ *     from earlier", bytes > 0) — NOT a literal reload;
  *  3. sustained chunk-route failure → §6.7's overflow path: the queue cap
  *     (via the page's e2e-only seam, see queueCapBytes in web/recorder.js)
  *     stops the recording politely — "Your internet paused — we saved N
@@ -26,11 +28,16 @@
  *     the page (the read-only __E2E_WAVEFORM probe) and live canvas
  *     snapshots that differ;
  *  6. Task 8's addition — the identity ladder's wall: a second device (a
- *     fresh context) meets the email-code wall, and typing the code (the
- *     mailer replaced by the product's own identity module against the
- *     same store) returns the page: the fresh link, remembered, greeting.
+ *     fresh context) meets the email-code wall; typing the code remembers
+ *     the device and reloads the CURRENT live link (never rotating it or
+ *     wiping device A);
+ *  7. final-review literal reload + double-tap: two rapid Record taps make
+ *     exactly one take; a literal reload mid-recording reaches terminal
+ *     `saved` with an ffprobe-valid file (real closing moov when MP4);
+ *  8. admin browser smoke: header-loaded admin page adds a person, toggles
+ *     the device_wall tunable, and has the distinct Revoke-only control.
  */
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import Database from "better-sqlite3";
@@ -91,10 +98,27 @@ async function freshLink(rt) {
 function takeRow(dbPath, takeId) {
   const db = new Database(dbPath, { readonly: true });
   try {
-    return db.prepare("SELECT id, kind, status, bytes, mime FROM takes WHERE id = ?").get(takeId);
+    return db
+      .prepare("SELECT id, kind, status, bytes, mime, watch_url, device FROM takes WHERE id = ?")
+      .get(takeId);
   } finally {
     db.close();
   }
+}
+
+/** Top-level MP4 atom order (moov before mdat = faststart / real closing moov). */
+function mp4AtomOrder(file) {
+  const buf = readFileSync(file);
+  const order = [];
+  let off = 0;
+  while (off + 8 <= buf.length) {
+    const size = buf.readUInt32BE(off);
+    const type = buf.toString("latin1", off + 4, off + 8);
+    order.push(type);
+    if (size < 8) break;
+    off += size;
+  }
+  return order;
 }
 
 /** The take's pipeline event kinds, in order (read-only connection). */
@@ -217,14 +241,10 @@ test("full flow: fake camera → chunks ≤ 15 MB → one intact, ffprobe-valid 
   expect(row.bytes, "row.bytes must equal the file's size on disk").toBe(fileSize);
   expect(row.mime).toMatch(/^video\//);
 
-  // Task 10's real Drive is wired into this server against a throwaway
-  // local alias remote (global-setup): the pipeline probes, copies the
-  // original + derived archive + sidecar to the remote AND the local
-  // mirror, and verifies both. The local backend cannot create public
-  // links, so the share-link step lands on the pinned retryable failure:
-  // status `failed` with a `failed-share` event — never `failed-upload`.
-  // This proves the take progressed past failed-upload end-to-end, the
-  // remote and mirror hold the files, and nothing local was deleted.
+  // The e2e rclone wrapper returns a synthetic URL for `link` while
+  // delegating copy/verify to the real local alias remote (global-setup),
+  // so the whole pipeline completes: archiving, sidecar, share link,
+  // status `saved`, the remote + mirror files, and nothing local deleted.
   await expect
     .poll(
       async () => {
@@ -233,10 +253,15 @@ test("full flow: fake camera → chunks ≤ 15 MB → one intact, ffprobe-valid 
       },
       { timeout: 15_000 },
     )
-    .toBe("failed");
+    .toBe("saved");
+  const statusBody = await (await fetch(`${rt.baseUrl}/api/takes/${takeId}`)).json();
+  expect(statusBody.watchUrl).toBe("https://drive.example/e2e-link");
   const kinds = takeEventKinds(rt.dbPath, takeId);
-  expect(kinds, `events: ${kinds.join(", ")}`).toContain("failed-share");
-  expect(kinds).not.toContain("failed-upload");
+  expect(kinds, `events: ${kinds.join(", ")}`).not.toContain("failed-upload");
+  expect(kinds).not.toContain("failed-share");
+  // The sidecar carries the spec's device field (the page sends its
+  // compact navigator descriptor on create).
+  expect(typeof takeRow(rt.dbPath, takeId).device).toBe("string");
   const remoteFiles = walkFiles(rt.driveDir);
   const mirrorFiles = walkFiles(rt.mirrorDir);
   expect(remoteFiles.length, "the Drive remote must hold the uploaded archive files").toBeGreaterThan(0);
@@ -265,7 +290,7 @@ test("full flow: fake camera → chunks ≤ 15 MB → one intact, ffprobe-valid 
   expect(String(format.format_name)).toMatch(/mp4|mov|webm|matroska/);
 });
 
-test("reload mid-recording → the open-take banner offers what was saved (§6.7 tab-discard)", async ({ page }) => {
+test("offline context close mid-recording → the open-take banner offers what was saved (§6.7 tab-discard, finish never lands)", async ({ page }) => {
   const rt = runtime();
   const token = await freshLink(rt);
 
@@ -281,15 +306,13 @@ test("reload mid-recording → the open-take banner offers what was saved (§6.7
     { timeout: 15_000 },
   );
 
-  // §6.7's banner serves deaths whose finish never lands. A literal
-  // healthy reload does NOT leave an open take: the pagehide path's
-  // keepalive finish (§6.3 order 6) fires and lands — verified while
-  // writing this spec: it even bypasses page-level route interception,
-  // so the test cannot block it per-page. The deterministic death that
-  // leaves the take open is the network-down discard (§6.7's network-
-  // drop row): the context goes offline at the moment the page dies —
-  // context-level offline emulation blocks the keepalive too — then the
-  // network returns and the link is re-opened.
+  // §6.7's banner serves deaths whose finish never lands. This spec is
+  // NOT a literal reload (the separate "literal reload mid-recording"
+  // spec covers the healthy-reload path): it deliberately makes the
+  // finish fail to land by taking the context offline at the moment the
+  // page closes (context-level offline emulation blocks even keepalive
+  // requests), then brings the network back and re-opens the link. The
+  // open take is still open server-side with durable bytes → banner.
   await page.context().setOffline(true);
   await page.close();
   await page.context().setOffline(false);
@@ -320,6 +343,98 @@ test("reload mid-recording → the open-take banner offers what was saved (§6.7
   await page2.click("#banner-keep");
   await expect(page2.locator("#state-saved")).toBeVisible();
   await expect(page2.locator("#saved-title")).toHaveText("✔ Saved, Mom.");
+});
+
+test("literal reload mid-recording: double-tap makes one take, reload completes saved with an ffprobe-valid file", async ({ page }) => {
+  test.setTimeout(130_000);
+  const rt = runtime();
+  const token = await freshLink(rt);
+
+  let takePosts = 0;
+  page.on("request", (req) => {
+    if (req.method() === "POST" && new URL(req.url()).pathname === "/api/takes") {
+      takePosts += 1;
+    }
+  });
+
+  await page.goto(`${rt.baseUrl}/r/${token}`);
+  await expect(page.locator("#greeting-title")).toHaveText("Hi Mom. 💜");
+
+  const createdPromise = page.waitForResponse(
+    (res) =>
+      res.request().method() === "POST" &&
+      new URL(res.url()).pathname === "/api/takes" &&
+      res.status() === 201,
+  );
+  // Two synchronous taps before the first await settles — the in-flight
+  // preparing guard must collapse them into exactly one take POST.
+  await page.evaluate(() => {
+    const btn = document.getElementById("record-video");
+    btn.click();
+    btn.click();
+  });
+  const created = await createdPromise;
+  const { takeId } = await created.json();
+  await expect(page.locator("#state-recording")).toBeVisible();
+
+  const firstChunk = page.waitForResponse(
+    (res) => CHUNK_URL.test(res.url()) && res.status() === 200,
+    { timeout: 20_000 },
+  );
+  await expect
+    .poll(
+      async () => {
+        const text = await page.locator("#elapsed").textContent();
+        const [minutes, seconds] = (text ?? "").split(":").map(Number);
+        if (!Number.isFinite(minutes) || !Number.isFinite(seconds)) return 0;
+        return minutes * 60 + seconds;
+      },
+      { timeout: 15_000 },
+    )
+    .toBeGreaterThanOrEqual(3);
+  await firstChunk;
+  expect(takePosts, "two rapid taps must create exactly one take").toBe(1);
+
+  // Literal healthy reload mid-recording: no Keep click afterwards.
+  await page.reload();
+
+  // §6.3 order 6 + goal 3: the unload path stops → awaits the final chunk
+  // → flushes; finish lands only after the flush resolves, otherwise the
+  // take stays open and the short configured backstop finalizes the
+  // intact stream from the bytes that landed. Either way terminal `saved`.
+  await expect
+    .poll(
+      async () => {
+        const res = await fetch(`${rt.baseUrl}/api/takes/${takeId}`);
+        const body = await res.json();
+        return body.status;
+      },
+      { timeout: 110_000, intervals: [2_000] },
+    )
+    .toBe("saved");
+  const status = await (await fetch(`${rt.baseUrl}/api/takes/${takeId}`)).json();
+  expect(status.watchUrl).toBe("https://drive.example/e2e-link");
+
+  const takeFile = join(rt.dataDir, "takes", takeId);
+  expect(existsSync(takeFile)).toBe(true);
+  const probe = ffprobe([
+    "-v", "error",
+    "-show_entries", "format=duration,format_name",
+    "-of", "json",
+    takeFile,
+  ]);
+  expect(probe.status, `ffprobe stderr: ${probe.stderr}`).toBe(0);
+  const format = JSON.parse(probe.stdout).format;
+  expect(Number(format.duration)).toBeGreaterThanOrEqual(2);
+  expect(String(format.format_name)).toMatch(/mp4|mov|webm|matroska/);
+  if (/mp4|mov/.test(String(format.format_name))) {
+    const order = mp4AtomOrder(takeFile);
+    expect(
+      order.indexOf("moov"),
+      `MP4 must carry a real closing moov before mdat (order: ${order.join(",")})`,
+    ).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf("moov")).toBeLessThan(order.indexOf("mdat"));
+  }
 });
 
 test("sustained chunk failure stops politely at the queue cap (§6.7 network down > cap)", async ({ page }) => {
@@ -539,13 +654,75 @@ test("the wall: a second device codes once, then the page is its own again (§6.
   await page2.fill("#recover-code", code);
   await page2.click("#recover-check");
 
-  // the page navigates to the FRESH link the check returned and the
-  // greeting renders — this device is remembered, the wall is gone
+  // Wall verification keeps the CURRENT live link (spec §6.1a: rotation
+  // is for recovery/suspicion only — a second device must never kill
+  // device A's link/registry): the page reloads the same /r/:token, now
+  // past the gate, remembered.
   await expect(page2.locator("#state-greeting")).toBeVisible({ timeout: 10_000 });
   await expect(page2.locator("#greeting-title")).toHaveText("Hi Mom. 💜");
   await expect(page2.locator("#record-video")).toBeVisible();
-  expect(page2.url().startsWith(`${rt.baseUrl}/r/`)).toBe(true);
-  expect(page2.url()).not.toBe(`${rt.baseUrl}/r/${token}`, "the fresh link replaced the old one");
+  expect(page2.url()).toBe(`${rt.baseUrl}/r/${token}`, "wall verification never rotates the link");
+
+  // Device A's token + remembered cookie still work (and can still fetch
+  // its page data, i.e. record/history access survives device B).
+  const deviceOne = await page.evaluate(async (t) => {
+    const res = await fetch(`/api/person?token=${encodeURIComponent(t)}`);
+    return { status: res.status, body: await res.json() };
+  }, token);
+  expect(deviceOne.status).toBe(200);
+  expect(deviceOne.body.name).toBe("Mom");
 
   await device2.close();
+});
+
+test("admin smoke: header-loaded page adds a person, toggles device_wall, and exposes revoke-only", async ({ browser }) => {
+  const rt = runtime();
+  const context = await browser.newContext({
+    extraHTTPHeaders: { "x-admin-token": rt.adminToken },
+  });
+  const page = await context.newPage();
+  try {
+    await page.goto(`${rt.adminUrl}/`);
+    await page.fill("#admin-token", rt.adminToken);
+    await page.click("#load");
+    await expect(page.locator("#status")).toHaveText("Loaded.");
+
+    await page.fill("#new-name", "Smoke Person");
+    await page.fill("#new-email", "smoke@example.com");
+    await page.click("#add-person button[type=submit]");
+    await expect(page.locator("#status")).toHaveText(/Person added/);
+    const row = page.locator("#people-body tr", { hasText: "Smoke Person" });
+    await expect(row).toContainText("Smoke Person");
+    await expect(row.locator("[data-revoke]")).toBeVisible();
+    await expect(row.locator("[data-reissue]")).toBeVisible();
+
+    // Toggle the runtime device_wall tunable through the UI and verify the
+    // server state + refreshed checkbox reflect it.
+    const checkbox = page.locator("#device-wall");
+    await expect(checkbox).toBeChecked();
+    await checkbox.uncheck();
+    await page.click("#tunables-form button[type=submit]");
+    await expect(page.locator("#status")).toHaveText("Tunables saved.");
+    await expect(checkbox).not.toBeChecked();
+    const tunablesRes = await fetch(`${rt.adminUrl}/api/tunables`, {
+      headers: { "x-admin-token": rt.adminToken },
+    });
+    expect((await tunablesRes.json()).tunables["identity.device_wall"]).toBe(false);
+
+    // Restore the default wall for any later spec.
+    await checkbox.check();
+    await page.click("#tunables-form button[type=submit]");
+    await expect(page.locator("#status")).toHaveText("Tunables saved.");
+    await expect(checkbox).toBeChecked();
+
+    // Distinct Revoke-only control hits /revoke and the refreshed row shows
+    // the revoked state.
+    await row.locator("[data-revoke]").click();
+    await expect(page.locator("#status")).toHaveText(/revoked/i);
+    await expect(
+      page.locator("#people-body tr", { hasText: "Smoke Person" }),
+    ).toContainText("(revoked)");
+  } finally {
+    await context.close();
+  }
 });

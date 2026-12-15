@@ -23,9 +23,11 @@ import { loadConfig } from "../src/config.js";
 import { createPipeline, mediaSpawnEnv, probe, type Notify } from "../src/pipeline.js";
 import {
   LINK_NOT_SUPPORTED_MARKER,
+  RCLONE_TIMEOUT_MS,
   checkRclone,
   copyToDrive,
   createDrive,
+  mirrorPathFor,
   mirrorRootFor,
   rclone,
   reconcileMirror,
@@ -157,6 +159,7 @@ function layoutTake(kind: string, startedAt: string): TakeRow {
     watch_url: "https://drive.example/watch",
     last_seen_at: startedAt,
     duration: null,
+    device: null,
   };
 }
 
@@ -259,6 +262,46 @@ test("remotePathFor: spec layout exactly — person/year/name, originals/ only f
 // rclone wrapper — copy/verify round-trip against the local alias remote.
 // ---------------------------------------------------------------------------
 
+test("mirror path containment: safe relative paths stay under the mirror root; escapes throw", () => {
+  const mirrorRoot = "/tmp/videolegacy-mirror-root";
+  const ok = mirrorPathFor(mirrorRoot, "Family Stories/Mom/2026/2026-12-13 1420 — video.mp4");
+  assert.equal(
+    ok,
+    resolve(mirrorRoot, "Family Stories/Mom/2026/2026-12-13 1420 — video.mp4"),
+  );
+  assert.ok(ok.startsWith(`${resolve(mirrorRoot)}/`));
+  for (const bad of [
+    "../escape.mp4",
+    "Family Stories/../../escape.mp4",
+    "../../etc/passwd",
+  ]) {
+    assert.throws(
+      () => mirrorPathFor(mirrorRoot, bad),
+      /mirror|escape|outside|unsafe/i,
+      `expected containment rejection for ${bad}`,
+    );
+  }
+  // A sibling-prefix path (root + "-evil") is outside too.
+  assert.throws(() => mirrorPathFor(mirrorRoot, "../videolegacy-mirror-root-evil/x"));
+});
+
+test("createDrive rejects a remote path that would escape the mirror before copying", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "videolegacy-drive-contain-"));
+  const cfg = { ...loadConfig({}), dataDir: join(dir, "data"), rcloneRemote: "test" };
+  const local = join(dir, "sample.bin");
+  writeFileSync(local, "bytes");
+  try {
+    const drive = createDrive(cfg);
+    await assert.rejects(
+      () => drive.copyToDrive(local, "../escape.mp4"),
+      /mirror|escape|outside|unsafe/i,
+    );
+    assert.ok(!existsSync(join(dir, "data", "escape.mp4")), "nothing escaped the mirror root");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("copyToDrive + verifyRemote round-trip against a local alias remote (size + MD5)", async () => {
   const remote = makeLocalRemote();
   try {
@@ -292,6 +335,24 @@ test("copyToDrive + verifyRemote round-trip against a local alias remote (size +
     });
   } finally {
     rmSync(remote.dir, { recursive: true, force: true });
+  }
+});
+
+test("rclone wrapper timeout option kills a hung binary; generous default constant exported", async () => {
+  assert.equal(RCLONE_TIMEOUT_MS, 30 * 60_000, "default rclone timeout is 30 minutes");
+  const dir = mkdtempSync(join(tmpdir(), "videolegacy-rclone-timeout-"));
+  try {
+    const fake = join(dir, "rclone-hang");
+    writeFileSync(fake, "#!/bin/sh\nexec sleep 10\n");
+    chmodSync(fake, 0o755);
+    const started = Date.now();
+    await assert.rejects(
+      () => rclone(["version"], { rclonePath: fake, timeoutMs: 80 }),
+      /timed out|timeout/i,
+    );
+    assert.ok(Date.now() - started < 2_000, "the hung child was killed at the timeout");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -902,6 +963,80 @@ test("boot without rclone emits the plain-language missing-rclone event and stil
       }
       assert.match(output, /rclone is not available/);
       assert.match(output, /scripts\/e2e-env\.sh/);
+      return;
+    } catch (err) {
+      if (attempt < 3 && /EADDRINUSE/.test(output)) {
+        continue;
+      }
+      throw err;
+    } finally {
+      if (child.exitCode === null) {
+        child.kill("SIGTERM");
+        await new Promise<void>((resolveExit) => {
+          const timer = setTimeout(() => {
+            child.kill("SIGKILL");
+            resolveExit();
+          }, 3_000);
+          child.once("exit", () => {
+            clearTimeout(timer);
+            resolveExit();
+          });
+        });
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("boot creates a nested non-existent DB_PATH parent directory", async () => {
+  const entry = resolve(dirname(fileURLToPath(import.meta.url)), "../src/index.js");
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const dir = mkdtempSync(join(tmpdir(), "videolegacy-boot-nesteddb-"));
+    const publicPort = await freePort();
+    let adminPort = await freePort();
+    while (adminPort === publicPort) {
+      adminPort = await freePort();
+    }
+    const nestedDb = join(dir, "deeply", "nested", "dbdir", "videolegacy.db");
+    const child = spawn(process.execPath, [entry], {
+      env: {
+        ...process.env,
+        PORT: String(publicPort),
+        ADMIN_PORT: String(adminPort),
+        DATA_DIR: join(dir, "data"),
+        DB_PATH: nestedDb,
+        BASE_URL: `http://localhost:${publicPort}`,
+        PATH: "/nonexistent-bin",
+        RCLONE_PATH: "/nonexistent-bin/rclone",
+        RCLONE_REMOTE: "test",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let output = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      output += chunk.toString("utf8");
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      output += chunk.toString("utf8");
+    });
+    try {
+      const deadline = Date.now() + 10_000;
+      for (;;) {
+        if (child.exitCode !== null) {
+          throw new Error(`server exited ${child.exitCode} before health; output:\n${output}`);
+        }
+        try {
+          const res = await fetch(`http://127.0.0.1:${publicPort}/api/health`);
+          if (res.ok) break;
+        } catch {
+          // not up yet
+        }
+        if (Date.now() > deadline) {
+          throw new Error(`server never became healthy; output:\n${output}`);
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.ok(existsSync(nestedDb), `nested db parent was not created: ${nestedDb}`);
       return;
     } catch (err) {
       if (attempt < 3 && /EADDRINUSE/.test(output)) {

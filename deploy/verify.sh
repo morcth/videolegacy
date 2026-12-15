@@ -67,6 +67,7 @@ RCLONE_CONFIG=/db/verify-rclone.conf
 RCLONE_CONFIG_VERIFY_TYPE=alias
 RCLONE_CONFIG_VERIFY_REMOTE=/data/verify-drive
 TUNNEL_TOKEN=verify-throwaway-tunnel-token
+TZ=UTC
 EOF
 export VIDEOLEGACY_ENV_FILE="$ENV_FILE"
 
@@ -193,6 +194,9 @@ if (!server) {
   const serverEnv = server.environment || {};
   if (serverEnv.TUNNEL_TOKEN !== "") {
     errors.push("server TUNNEL_TOKEN must be blanked in compose environment, got: " + JSON.stringify(serverEnv.TUNNEL_TOKEN));
+  }
+  if (serverEnv.TZ !== "UTC") {
+    errors.push("server TZ wiring expected UTC in the throwaway config, got: " + JSON.stringify(serverEnv.TZ));
   }
 }
 if (errors.length) {

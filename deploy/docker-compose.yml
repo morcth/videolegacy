@@ -36,6 +36,9 @@ services:
       DATA_DIR: /data
       DB_PATH: /db/videolegacy.db
       RCLONE_CONFIG: ${RCLONE_CONFIG:-/db/rclone.conf}
+      # Schedule day keys / "Monday 08:00 local" follow this timezone;
+      # default UTC when TZ is unset or empty.
+      TZ: ${TZ:-UTC}
       # The tunnel token is only for the cloudflared service; blank it on
       # the server even though the shared env file carries it.
       TUNNEL_TOKEN: ""

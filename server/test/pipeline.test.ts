@@ -22,6 +22,8 @@ import { generateTakeId } from "../src/tokens.js";
 import { openDb, type Db, type EventRow, type Person, type TakeRow } from "../src/db.js";
 import { LINK_NOT_SUPPORTED_MARKER } from "../src/drive.js";
 import {
+  MAX_NORMALIZE_RETRIES,
+  MAX_SIDECAR_RETRIES,
   buildNormalizeArgs,
   createPipeline,
   createPipelineWorker,
@@ -61,10 +63,10 @@ const STARTED_AT_LATER = "2026-12-13T14:21:07.000Z";
 const remuxArgs = (i: string, o: string): string[] => ["-i", i, "-c", "copy", "-movflags", "+faststart", o];
 const videoArgs = (i: string, o: string): string[] => [
   "-i", i, "-c:v", "libx264", "-preset", "veryfast", "-b:v", "1500k",
-  "-c:a", "aac", "-b:a", "96k", "-threads", "2", o,
+  "-c:a", "aac", "-b:a", "96k", "-threads", "2", "-movflags", "+faststart", o,
 ];
 const voiceArgs = (i: string, o: string): string[] => [
-  "-i", i, "-c:a", "aac", "-b:a", "96k", "-threads", "2", o,
+  "-i", i, "-c:a", "aac", "-b:a", "96k", "-threads", "2", "-movflags", "+faststart", o,
 ];
 
 interface DriveCall {
@@ -148,6 +150,9 @@ interface Env {
     file?: string;
     bytes?: number;
     startedAt?: string;
+    status?: string;
+    watchUrl?: string | null;
+    device?: string | null;
   }) => string;
 }
 
@@ -162,15 +167,20 @@ async function withEnv(fn: (env: Env) => void | Promise<void>): Promise<void> {
     file?: string;
     bytes?: number;
     startedAt?: string;
+    status?: string;
+    watchUrl?: string | null;
+    device?: string | null;
   }): string => {
     const id = generateTakeId();
     db.insertTake({
       id,
       personId: person.id,
       kind: so.kind,
-      status: "finalizing",
+      status: so.status ?? "finalizing",
       startedAt: so.startedAt ?? STARTED_AT,
       lastSeenAt: so.startedAt ?? STARTED_AT,
+      ...(so.watchUrl === undefined ? {} : { watchUrl: so.watchUrl }),
+      ...(so.device === undefined ? {} : { device: so.device }),
     });
     if (so.file !== undefined) {
       copyFileSync(so.file, join(takesDir, id));
@@ -353,12 +363,29 @@ function layoutTake(kind: string, startedAt: string): TakeRow {
     watch_url: null,
     last_seen_at: startedAt,
     duration: null,
+    device: null,
   };
 }
 
 const REMUX_SHAPED: Probe = { container: "mp4", vcodec: "h264", acodec: "aac" };
 const TRANSCODE_SHAPED: Probe = { container: "webm", vcodec: "vp8", acodec: "opus" };
 const VOICE_REMUX_SHAPED: Probe = { container: "mp4", vcodec: "", acodec: "aac" };
+
+test("remotePathFor rejects unsafe person-name path components (path traversal defence)", () => {
+  const video = layoutTake("video", STARTED_AT);
+  for (const name of ["../evil", "a/b", "a\\b", "..", ".", ".hidden", "trailing.", "bad\u0000name", "bad\nname", ""]) {
+    assert.throws(
+      () => remotePathFor({ ...layoutPerson, name }, video, "archive", REMUX_SHAPED),
+      /person name|name/i,
+      `unsafe person name ${JSON.stringify(name)} must be rejected`,
+    );
+  }
+  // ordinary names with spaces/apostrophes still work
+  assert.match(
+    remotePathFor({ ...layoutPerson, name: "Grandma Rose O'Neil" }, video, "archive", REMUX_SHAPED),
+    /^Family Stories\/Grandma Rose O'Neil\//,
+  );
+});
 
 test("remotePathFor: the spec's Drive layout — person/year/stamp — label, originals/ only for re-encodes", () => {
   const video = layoutTake("video", STARTED_AT);
@@ -411,7 +438,7 @@ test("remotePathFor: the spec's Drive layout — person/year/stamp — label, or
 
 test("processTake on the mp4 fixture: saved, faststart remux, I4 original-first, sidecar, watch url, arrival email", async () => {
   await withEnv(async (env) => {
-    const id = env.seedTake({ kind: "video", file: MP4_FIXTURE });
+    const id = env.seedTake({ kind: "video", file: MP4_FIXTURE, device: "Linux x86_64 · Chrome" });
     const originalPath = join(env.dir, "takes", id);
     const derivedPath = `${originalPath}.mp4`;
     const sidecarPath = `${originalPath}.json`;
@@ -483,11 +510,13 @@ test("processTake on the mp4 fixture: saved, faststart remux, I4 original-first,
     assert.equal(sidecar.takeId, id);
     assert.equal(sidecar.kind, "video");
     assert.equal(sidecar.sha256, sha256Hex(originalPath));
+    assert.equal(sidecar.device, "Linux x86_64 · Chrome", "sidecar carries the spec's device field");
     assert.ok(
-      typeof sidecar.durationSeconds === "number" &&
-        sidecar.durationSeconds >= 1.5 && sidecar.durationSeconds <= 2.5,
-      `sidecar durationSeconds out of range: ${String(sidecar.durationSeconds)}`,
+      typeof sidecar.duration === "number" &&
+        sidecar.duration >= 1.5 && sidecar.duration <= 2.5,
+      `sidecar duration out of range: ${String(sidecar.duration)}`,
     );
+    assert.ok(!("durationSeconds" in sidecar), "sidecar uses the spec's duration name");
     const sidecarCopy = calls.find((c) => c.method === "copyToDrive" && c.local === sidecarPath);
     assert.ok(sidecarCopy !== undefined, "the sidecar is copied to Drive");
 
@@ -521,6 +550,12 @@ test("processTake on the webm fixture: the transcode branch end-to-end — h264/
     const outputProbe = await probe(derivedPath);
     assert.equal(outputProbe.vcodec, "h264");
     assert.equal(outputProbe.acodec, "aac");
+    // spec §6.5: the transcode output is faststart too (moov before mdat)
+    const outputOrder = mp4AtomOrder(derivedPath);
+    assert.ok(
+      outputOrder.indexOf("moov") < outputOrder.indexOf("mdat"),
+      `faststart transcode: moov must precede mdat (order: ${outputOrder.join(",")})`,
+    );
 
     // re-encoded: the verbatim original went to originals/, the derived is the archive
     const originalCopy = calls.find((c) => c.method === "copyToDrive" && c.local === originalPath);
@@ -742,6 +777,8 @@ test("a throwing processTake never kills the worker — the tick resolves and th
       processTake: async () => {
         throw new Error("boom");
       },
+      retryNormalize: async () => {},
+      retrySidecar: async () => {},
     };
     const brokenWorker = createPipelineWorker({ pipeline: boom, db: env.db, log: (m) => workerErrors.push(m) });
     await assert.doesNotReject(brokenWorker.tick());
@@ -964,6 +1001,223 @@ test("ffmpeg watchdog: kills a hung normalize, records stuck-normalize, saves-wi
   });
 });
 
+test("normalize retry: saved failed-normalize take re-runs from the verified original; latest-terminal guard; original untouched", async () => {
+  await withEnv(async (env) => {
+    const oldIso = new Date(Date.now() - 60 * 60_000).toISOString();
+    const retryId = env.seedTake({
+      kind: "video",
+      file: WEBM_FIXTURE,
+      status: "saved",
+      watchUrl: "https://drive.example/original",
+      startedAt: STARTED_AT,
+    });
+    env.db.recordEvent(retryId, "failed-normalize", "earlier ffmpeg failed", oldIso);
+
+    // latest terminal event is failed-share, not a normalize failure → ineligible
+    const guardedId = env.seedTake({
+      kind: "video",
+      file: WEBM_FIXTURE,
+      status: "saved",
+      watchUrl: "https://drive.example/guarded",
+      startedAt: STARTED_AT_LATER,
+    });
+    env.db.recordEvent(guardedId, "failed-normalize", "old", oldIso);
+    env.db.recordEvent(guardedId, "failed-share", "later terminal", oldIso);
+
+    // recent normalize failure is below the retry threshold → ineligible
+    const recentId = env.seedTake({
+      kind: "video",
+      file: WEBM_FIXTURE,
+      status: "saved",
+      watchUrl: "https://drive.example/recent",
+      startedAt: "2026-12-13T14:22:00.000Z",
+    });
+    env.db.recordEvent(recentId, "failed-normalize", "just now");
+
+    const originalPath = join(env.dir, "takes", retryId);
+    const originalSha = sha256Hex(originalPath);
+    const { calls, drive } = makeFakeDrive();
+    const { arrivals, failures, notify } = makeFakeNotify();
+    const pipeline = createPipeline({ db: env.db, dataDir: env.dir, drive, notify, log: () => {} });
+    const worker = createPipelineWorker({ pipeline, db: env.db, log: () => {} });
+
+    await worker.tick();
+
+    const row = env.db.getTake(retryId);
+    assert.equal(row?.status, "saved");
+    assert.equal(
+      row?.watch_url,
+      `https://drive.example/${encodeURIComponent("Family Stories/Mom/2026/2026-12-13 1420 — video.mp4")}`,
+      "watch link is replaced by the normalized archive's link",
+    );
+    const derivedPath = `${originalPath}.mp4`;
+    assert.ok(existsSync(derivedPath), "the derived archive was re-encoded");
+    const outputProbe = await probe(derivedPath);
+    assert.equal(outputProbe.vcodec, "h264");
+    assert.equal(outputProbe.acodec, "aac");
+    assert.equal(sha256Hex(originalPath), originalSha, "the original is never touched (I4)");
+    assert.ok(
+      !calls.some((c) => c.method === "copyToDrive" && c.local === originalPath),
+      "the already-verified original is not re-uploaded on retry",
+    );
+    assert.ok(
+      calls.some((c) => c.method === "copyToDrive" && c.local === derivedPath),
+      "the derived archive is uploaded to the archive path",
+    );
+    const share = calls.find((c) => c.method === "shareLink");
+    assert.equal(share?.remote, "Family Stories/Mom/2026/2026-12-13 1420 — video.mp4");
+    assert.equal(arrivals.length, 0, "normalize retry does not duplicate the arrival email");
+    assert.equal(failures.length, 0);
+    const kinds = env.db.eventsForTake(retryId).map((e) => e.kind);
+    assert.ok(kinds.includes("normalize-retry"), `events: ${JSON.stringify(kinds)}`);
+    assert.ok(kinds.includes("normalize-retry-succeeded"), `events: ${JSON.stringify(kinds)}`);
+
+    // the guarded and recent takes were not retried
+    assert.ok(!env.db.eventsForTake(guardedId).some((e) => e.kind === "normalize-retry"));
+    assert.ok(!env.db.eventsForTake(recentId).some((e) => e.kind === "normalize-retry"));
+    assert.equal(env.db.getTake(guardedId)?.watch_url, "https://drive.example/guarded");
+    assert.equal(env.db.getTake(recentId)?.watch_url, "https://drive.example/recent");
+  });
+});
+
+test("normalize retry failure records an event per attempt and keeps the saved state", async () => {
+  await withEnv(async (env) => {
+    const oldIso = new Date(Date.now() - 60 * 60_000).toISOString();
+    const id = env.seedTake({
+      kind: "video",
+      file: BAD_ODD_FIXTURE,
+      status: "saved",
+      watchUrl: "https://drive.example/original",
+    });
+    const originalPath = join(env.dir, "takes", id);
+    const originalSha = sha256Hex(originalPath);
+    env.db.recordEvent(id, "failed-normalize", "initial failure", oldIso);
+    const { calls, drive } = makeFakeDrive();
+    const { arrivals, failures, notify } = makeFakeNotify();
+    const pipeline = createPipeline({ db: env.db, dataDir: env.dir, drive, notify, log: () => {} });
+    const worker = createPipelineWorker({ pipeline, db: env.db, log: () => {} });
+
+    await worker.tick();
+
+    assert.equal(env.db.getTake(id)?.status, "saved");
+    assert.equal(env.db.getTake(id)?.watch_url, "https://drive.example/original");
+    const events = env.db.eventsForTake(id);
+    assert.equal(events.filter((e) => e.kind === "failed-normalize").length, 2, "initial + retry failure");
+    assert.ok(events.some((e) => e.kind === "normalize-retry"));
+    assert.equal(calls.filter((c) => c.method === "shareLink").length, 0);
+    assert.equal(sha256Hex(originalPath), originalSha);
+    assert.equal(arrivals.length, 0);
+    assert.equal(failures.length, 0);
+  });
+});
+
+test("normalize retry cap: after MAX_NORMALIZE_RETRIES records normalize-retries-exhausted once", async () => {
+  await withEnv(async (env) => {
+    const oldIso = new Date(Date.now() - 60 * 60_000).toISOString();
+    const id = env.seedTake({
+      kind: "video",
+      file: WEBM_FIXTURE,
+      status: "saved",
+      watchUrl: "https://drive.example/original",
+    });
+    env.db.recordEvent(id, "failed-normalize", "initial failure", oldIso);
+    for (let i = 0; i < MAX_NORMALIZE_RETRIES; i++) {
+      env.db.recordEvent(id, "normalize-retry", `attempt ${i + 1}`, oldIso);
+    }
+    const { calls, drive } = makeFakeDrive();
+    const { notify } = makeFakeNotify();
+    const pipeline = createPipeline({ db: env.db, dataDir: env.dir, drive, notify, log: () => {} });
+    const worker = createPipelineWorker({ pipeline, db: env.db, log: () => {} });
+
+    await worker.tick();
+    await worker.tick();
+
+    const events = env.db.eventsForTake(id);
+    assert.equal(
+      events.filter((e) => e.kind === "normalize-retries-exhausted").length,
+      1,
+      "the give-up event is recorded once, digest-visible",
+    );
+    assert.equal(env.db.getTake(id)?.status, "saved");
+    assert.equal(calls.filter((c) => c.method === "copyToDrive").length, 0, "no further retry ran");
+  });
+});
+
+test("sidecar retry: saved failed-sidecar take re-copies the sidecar only (no re-transcode) and clears on repair", async () => {
+  await withEnv(async (env) => {
+    const oldIso = new Date(Date.now() - 60 * 60_000).toISOString();
+    const id = env.seedTake({
+      kind: "video",
+      file: MP4_FIXTURE,
+      status: "saved",
+      watchUrl: "https://drive.example/watch",
+      device: "TestOS · Chrome",
+    });
+    const originalPath = join(env.dir, "takes", id);
+    const sidecarPath = `${originalPath}.json`;
+    env.db.recordEvent(id, "failed-sidecar", "upload failed", oldIso);
+    // pin the duration so the regenerated sidecar has an honest value
+    const raw = new Database(join(env.dir, "test.db"));
+    try {
+      raw.prepare("UPDATE takes SET duration = ? WHERE id = ?").run(2_000, id);
+    } finally {
+      raw.close();
+    }
+    const { calls, drive } = makeFakeDrive();
+    const { notify } = makeFakeNotify();
+    const pipeline = createPipeline({ db: env.db, dataDir: env.dir, drive, notify, log: () => {} });
+    const worker = createPipelineWorker({ pipeline, db: env.db, log: () => {} });
+
+    await worker.tick();
+
+    assert.ok(existsSync(sidecarPath), "the missing sidecar file was regenerated");
+    const sidecar = JSON.parse(readFileSync(sidecarPath, "utf8"));
+    assert.equal(sidecar.takeId, id);
+    assert.equal(sidecar.device, "TestOS · Chrome");
+    assert.equal(sidecar.duration, 2);
+    const copies = calls.filter((c) => c.method === "copyToDrive");
+    assert.equal(copies.length, 1, "only the sidecar is copied");
+    assert.equal(copies[0].local, sidecarPath);
+    assert.equal(copies[0].remote, "Family Stories/Mom/2026/2026-12-13 1420 — video.json");
+    assert.equal(calls.filter((c) => c.method === "shareLink").length, 0);
+    assert.ok(!existsSync(`${originalPath}.mp4`), "no normalize/re-transcode ran");
+    const kinds = env.db.eventsForTake(id).map((e) => e.kind);
+    assert.ok(kinds.includes("sidecar-retry"), `events: ${JSON.stringify(kinds)}`);
+    assert.ok(kinds.includes("sidecar-repaired"), `events: ${JSON.stringify(kinds)}`);
+
+    // repaired: another tick does not copy again
+    await worker.tick();
+    assert.equal(calls.filter((c) => c.method === "copyToDrive").length, 1);
+  });
+});
+
+test("sidecar retry cap: after MAX_SIDECAR_RETRIES records sidecar-retries-exhausted once", async () => {
+  await withEnv(async (env) => {
+    const oldIso = new Date(Date.now() - 60 * 60_000).toISOString();
+    const id = env.seedTake({
+      kind: "video",
+      file: MP4_FIXTURE,
+      status: "saved",
+      watchUrl: "https://drive.example/watch",
+    });
+    env.db.recordEvent(id, "failed-sidecar", "never worked", oldIso);
+    for (let i = 0; i < MAX_SIDECAR_RETRIES; i++) {
+      env.db.recordEvent(id, "sidecar-retry", `attempt ${i + 1}`, oldIso);
+    }
+    const { calls, drive } = makeFakeDrive();
+    const { notify } = makeFakeNotify();
+    const pipeline = createPipeline({ db: env.db, dataDir: env.dir, drive, notify, log: () => {} });
+    const worker = createPipelineWorker({ pipeline, db: env.db, log: () => {} });
+
+    await worker.tick();
+    await worker.tick();
+
+    const events = env.db.eventsForTake(id);
+    assert.equal(events.filter((e) => e.kind === "sidecar-retries-exhausted").length, 1);
+    assert.equal(calls.filter((c) => c.method === "copyToDrive").length, 0);
+  });
+});
+
 test("worker tick containment: throwing requeue stages never block the finalizing pass or reject", async () => {
   await withEnv(async (env) => {
     const id = env.seedTake({ kind: "video", file: MP4_FIXTURE });
@@ -977,6 +1231,12 @@ test("worker tick containment: throwing requeue stages never block the finalizin
       },
       requeueRetryableFailedTakes: () => {
         throw new Error("retry requeue boom");
+      },
+      listNormalizeRetryCandidates: () => {
+        throw new Error("normalize retry boom");
+      },
+      listSidecarRetryCandidates: () => {
+        throw new Error("sidecar retry boom");
       },
       listTakesByStatus: (status: string) => env.db.listTakesByStatus(status),
       recordEvent: (takeId: string, kind: string, detail?: string) =>
@@ -1002,6 +1262,8 @@ test("worker tick containment: throwing requeue stages never block the finalizin
       logs.some((m) => m.includes("failed-take retry requeue failed")),
       `expected the retry requeue failure log: ${logs.join(" | ")}`,
     );
+    assert.ok(logs.some((m) => m.includes("normalize retry stage failed")));
+    assert.ok(logs.some((m) => m.includes("sidecar retry stage failed")));
   });
 });
 

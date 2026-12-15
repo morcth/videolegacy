@@ -2,11 +2,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  DAILY_LIMIT_COPY,
   MIME_LADDERS,
   bannerLine,
   captureConstraints,
   createChunkPost,
   createStatusPoller,
+  deviceDescriptor,
   estimateDurationMs,
   estimateMinutes,
   formatElapsed,
@@ -105,6 +107,46 @@ test("interrupted copy names the saved minutes for each interruption path", () =
   const gone = interruptedCopy({ reason: "gone", minutes: 7, flushed: false });
   assert.equal(gone.title, "Your recording stopped early");
   assert.equal(gone.detail, "7 minutes of story were saved.");
+});
+
+test("daily-limit copy is a distinct interrupted variant, never 'Your internet paused'", () => {
+  const limit = interruptedCopy({ reason: "limit", minutes: 3, flushed: false });
+  assert.equal(limit.title, DAILY_LIMIT_COPY);
+  assert.equal(DAILY_LIMIT_COPY, "You've recorded a lot today — please continue tomorrow.");
+  assert.notEqual(limit.title, "Your internet paused");
+  assert.equal(limit.nothingLost, false);
+  assert.match(limit.detail, /3 minutes/);
+});
+
+test("device descriptor is a compact platform + browser family string", () => {
+  assert.equal(
+    deviceDescriptor({
+      userAgent:
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+      platform: "Linux x86_64",
+    }),
+    "Linux x86_64 · Chrome",
+  );
+  assert.equal(
+    deviceDescriptor({
+      userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 27_0 like Mac OS X) Version/27.0 Mobile/15E148 Safari/604.1",
+      platform: "iPhone",
+      userAgentData: { platform: "iOS" },
+    }),
+    "iOS · Safari",
+  );
+  assert.equal(
+    deviceDescriptor({
+      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Firefox/140.0",
+      platform: "Win32",
+    }),
+    "Win32 · Firefox",
+  );
+  assert.equal(deviceDescriptor(null), "Unknown · Browser");
+  assert.ok(
+    deviceDescriptor({ platform: "x".repeat(200) + "Chrome", userAgent: "Chrome/1" }).length <= 120,
+    "descriptor stays short",
+  );
 });
 
 test("one minute reads as a minute; less than half a minute reads as less than a minute", () => {
@@ -456,6 +498,16 @@ test("other statuses (429, 413, 5xx) pass through resolved — the queue classif
   const res = await post("/x", new Blob(["a"]), { "x-sha256": "1" });
   assert.equal(res.status, 429);
   assert.equal(res.nextOffset, 0);
+  assert.equal(res.error, undefined, "plain overload has no daily-cap marker");
+});
+
+test("the daily-cap 429 marker is parsed and forwarded for the queue", async () => {
+  const post = createChunkPost({
+    fetchFn: async () => fakeResponse(429, JSON.stringify({ error: "daily-cap" })),
+    timeoutMs: 1_000,
+  });
+  const res = await post("/x", new Blob(["a"]), { "x-sha256": "1" });
+  assert.deepEqual(res, { status: 429, nextOffset: 0, error: "daily-cap" });
 });
 
 /**

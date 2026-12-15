@@ -74,22 +74,30 @@ take. No stop-and-save banner is expected on Android.
 
 **Disposition:** **untested by choice in the pilot** — iOS memory-pressure
 tab eviction cannot be induced reliably on demand on a real family phone
-without risking other tabs/data, and the resulting UX is the same
-reload-banner contract covered by the Playwright reload spec and item D
-below. It is documented here so the untested item is explicit, not
-silently assumed.
+without risking other tabs/data, and the resulting UX is the banner
+contract for a death whose finish never lands, covered by the Playwright
+offline-close spec and item D below. It is documented here so the untested
+item is explicit, not silently assumed.
 
-**Contract if it happens:** re-opening the link shows `"We saved 4
-minutes from earlier"` banner + choices when uploaded bytes are durable
-server-side; before the 30-minute finalize backstop the take is still
-open; after it, the banner shows the finalized take with its watch link
-(the server finalized on heartbeat loss). No bytes are lost.
+**Contract if it happens:** the tab dies before `finish` lands (memory
+pressure, network down at close, battery death). If the take is still
+open and uploaded bytes are durable server-side, re-opening the link shows
+`"We saved N minutes from earlier"` banner + choices; once the 30-minute
+backstop has finalized it, the finalized take appears in **history** with
+its watch link (no banner). Every byte that reached the server is safe.
 
-### D. Reload banner (all devices)
+### D. Banner for a death whose finish never lands (all devices)
 
-**Pilot steps:** start a take, record ≥ 10 s so bytes are uploaded, reload
-the page (or close/reopen the same link in the same browser context).
-Try **Keep** on one take and **Not now** on another.
+This is the banner trigger: a death whose **finish never lands** — the
+page dies offline at close, the tab is killed while network is down, or
+the battery dies before the finalize request can succeed. A healthy
+literal reload is a different acceptance (D2 below).
+
+**Pilot steps:** start a take, record ≥ 10 s so bytes are uploaded, then
+make the finish fail to land: e.g. put the device offline at the moment
+the page closes/is killed (or in Playwright the offline context-close
+spec). Re-open the same link in the same browser context. Try **Keep** on
+one take and **Not now** on another.
 
 **Acceptance:**
 - `"We saved N minutes from earlier"` banner appears with the open take's
@@ -98,9 +106,35 @@ Try **Keep** on one take and **Not now** on another.
   server records the take finalized with saved bytes (a 410/backstop race
   lands on the same saved screen).
 - **Not now** hides the banner and deletes nothing; the take eventually
-  finalizes via the 30-minute backstop (still appears in history).
-- Never says "Nothing was lost" unless the queue actually flushed
-  (UI rule).
+  finalizes via the 30-minute backstop — a later open shows it as a
+  finalized **history** row with its watch link, not as a banner.
+- Never says "Nothing was lost" unless the queue actually flushed (UI
+  rule).
+
+### D2. Literal reload mid-recording (healthy) — **NEW, post-final-review acceptance**
+
+A literal reload (reload button / bookmark, network healthy) must not
+depend on the banner. The unload path runs the same bounded conclude core
+as a normal stop: stop recorder → await the final chunk (bounded) →
+flush the upload queue; the keepalive `finish` is sent only after the
+flush resolves. If the flush cannot complete before the page dies, **no
+finish is sent** — the take stays open and the reload banner / backstop
+finalizes the intact stream from whatever landed.
+
+**Pilot steps:** start a take, record ≥ 10 s, then literally reload the
+page mid-recording (do not go offline, do not click Keep afterwards).
+
+**Acceptance:**
+- The take reaches a terminal **saved** state (either the unload path's
+  flush+finish landed, or the backstop finalized it after the reload).
+- The take file is ffprobe-valid with a real closing moov (not a
+  truncated, moov-less MP4) and the saved take appears in history with its
+  watch link.
+- No banner is required on a healthy literal reload; if the page does
+  show one briefly before finalization, that is the D contract, not a
+  failure.
+- Every captured second in the uploaded stream survives (no queue bytes
+  left behind by a finish racing the unload).
 
 ### E. Second-device code (identity ladder, §6.1a)
 
@@ -112,13 +146,17 @@ device.
 - First device of a fresh/rotated link: grace — registers silently, no
   code.
 - Second/new device: one 6-digit email code screen (no enumeration /
-  plain language); code arrives by email (Brevo); enter it → fresh link
-  opens the greeting and the device is remembered (cookie HttpOnly,
-  Secure, SameSite=Lax, ~1-year sliding).
+  plain language); code arrives by email (Brevo); enter it → the wall is
+  passed, the **current** `/r/:token` reloads to the greeting, and this
+  device is remembered (cookie HttpOnly, Secure, SameSite=Lax, ~1-year
+  sliding). The wall verification does **not** rotate the link or clear
+  the device registry: device A's link and cookie keep working.
 - Re-opening on that remembered device: no code (remembered rung).
 - Wrong code / expired code / 5 attempts and lockout follow §6.1a
-  (plain "That code didn't work" copy; honest lockout; recovery "email me
-  my link" rotates the tail).
+  (plain "That code didn't work" copy; honest lockout; known and unknown
+  emails share the same bad×5→locked sequence).
+- Tokenless "Lost your link?" recovery (no live token presented) rotates
+  the tail and clears the device registry per §6.1a.
 - Rotating/reissuing from admin resets the registry (old device codes
   again).
 
@@ -213,7 +251,8 @@ cap; at minimum verify the message on device if practical).
 | A iOS lock/background (continuation or fallback recorded) | ☐ | n/a | — | — |
 | B Android lock continues | n/a | ☐ | — | — |
 | C iOS tab discard — **untested by choice** | ☑ acknowledged | n/a | — | — |
-| D Reload banner (keep / not now) | ☐ | ☐ | — | — |
+| D Banner for finish-never-lands (keep / not now) | ☐ | ☐ | — | — |
+| D2 Literal reload mid-recording (completes valid, no banner needed) | ☐ | ☐ | — | — |
 | E Second-device code + remembered re-open | ☐ | ☐ | ☐ | — |
 | F 10-minute take memory flat (devtools readings recorded) | ☐ | ☐ | — | — |
 | G Watch link opens anonymously | ☐ | ☐ | — | ☐ |

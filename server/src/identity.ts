@@ -57,8 +57,14 @@ export const COOKIE_MAX_AGE_S = 31_536_000;
 /** The gate's verdict (spec §6.1a). */
 export type GateResult = "grace" | "remembered" | "code-required";
 
-/** A successful code check returns the person's fresh link. */
-export type CheckResult = { url: string } | "bad" | "locked";
+/**
+ * A successful code check has two shapes (spec §6.1a):
+ *  - wall verification (the caller proved it holds a live token): `{verified:true}`,
+ *    leaving the current link and every remembered device untouched;
+ *  - tokenless recovery ("lost the link"): `{url}` — the fresh rotated link
+ *    after the device registry is reset.
+ */
+export type CheckResult = { url: string } | { verified: true } | "bad" | "locked";
 
 /**
  * The code-email transport. Task 11 wires Brevo here; the default is a
@@ -96,12 +102,19 @@ export interface Identity {
    */
   issueCode(email: string): void;
   /**
-   * Check a typed code: `{url}` (the fresh link — success rotates the
-   * token and resets the device registry), `"bad"` (wrong, expired,
-   * unknown email, revoked person — deliberately indistinguishable), or
-   * `"locked"` (too many wrong attempts; even the correct code is refused).
+   * Check a typed code with one per-email attempt/lockout account shared by
+   * known and unknown addresses. On success:
+   *  - default (wall verification): `{verified:true}` — one-time code
+   *    deleted, NO rotation and NO device-registry reset (spec §6.1a: the
+   *    current link keeps working and the already-remembered devices stay
+   *    remembered; the route remembers the verifying device);
+   *  - `{recovery:true}` (tokenless lost-link recovery): `{url}` — fresh
+   *    rotated link and a reset device registry (spec §6.1a rotation rule).
+   * `"bad"` (wrong, expired, unknown/revoked — indistinguishable by
+   * construction) or `"locked"` (too many wrong attempts; even the correct
+   * code is refused until the lockout expires).
    */
-  checkCode(email: string, code: string): CheckResult;
+  checkCode(email: string, code: string, opts?: { recovery?: boolean }): CheckResult;
 }
 
 export interface IdentityDeps {
@@ -216,15 +229,25 @@ export function createIdentity(deps: IdentityDeps): Identity {
       if (person === undefined || person.revoked) {
         return;
       }
-      const outstanding = db.getRecoveryCode(person.id);
+      const now = clock.now();
+      const attemptsRow = db.getRecoveryAttemptsForEmail(email);
       if (
-        outstanding?.locked_until !== undefined &&
-        outstanding.locked_until !== null &&
-        clock.now() < Date.parse(outstanding.locked_until)
+        attemptsRow?.locked_until !== undefined &&
+        attemptsRow.locked_until !== null &&
+        now < Date.parse(attemptsRow.locked_until)
       ) {
         // Locked: silently withheld — no fresh code, no email, and the
         // caller still answers like a success.
         return;
+      }
+      if (
+        attemptsRow?.locked_until !== undefined &&
+        attemptsRow.locked_until !== null &&
+        now >= Date.parse(attemptsRow.locked_until)
+      ) {
+        // Lockout expiry resets the attempt window honestly; mid-attempt
+        // re-issues never do.
+        db.resetRecoveryAttemptsForEmail(email);
       }
       db.upsertRecoveryCode(person.id, hash, isoAfter(CODE_TTL_MS));
       // Digest instrumentation (Task 11): count codes sent vs completed via
@@ -235,47 +258,69 @@ export function createIdentity(deps: IdentityDeps): Identity {
       dispatchCodeEmail(sender, person.email ?? email.trim(), code);
     },
 
-    checkCode(email, code) {
+    checkCode(email, code, opts = {}) {
+      const now = clock.now();
+      // Uniform attempt/lockout accounting keyed by the normalized email
+      // hash — for known, unknown, and revoked addresses alike — so the
+      // verdict sequence cannot reveal whether an email is on the roster.
+      const attemptsRow = db.getRecoveryAttemptsForEmail(email);
+      if (
+        attemptsRow?.locked_until !== undefined &&
+        attemptsRow.locked_until !== null
+      ) {
+        const lockedUntil = Date.parse(attemptsRow.locked_until);
+        if (now < lockedUntil) {
+          return "locked";
+        }
+        db.resetRecoveryAttemptsForEmail(email);
+      }
+      if (typeof code !== "string" || !/^\d{6}$/.test(code)) {
+        // Malformed input can never match; refuse it without burning an
+        // attempt for known or unknown addresses alike.
+        return "bad";
+      }
       const person = db.getPersonByEmail(email.trim());
       if (person === undefined || person.revoked) {
+        // Account the wrong attempt identically for an unknown/revoked
+        // address so its verdict sequence matches a known one.
+        bumpAttempt(email, now);
         return "bad";
       }
       const row = db.getRecoveryCode(person.id);
-      if (row === undefined) {
+      if (
+        row === undefined ||
+        now > Date.parse(row.expires_at) ||
+        !digestsEqual(sha256Hex(code), row.hash)
+      ) {
+        bumpAttempt(email, now);
         return "bad";
       }
-      const now = clock.now();
-      if (row.locked_until !== null && now < Date.parse(row.locked_until)) {
-        return "locked";
-      }
-      if (now > Date.parse(row.expires_at)) {
-        return "bad";
-      }
-      if (typeof code !== "string" || !/^\d{6}$/.test(code)) {
-        // Malformed input can never match; refuse it without burning one
-        // of the person's five attempts.
-        return "bad";
-      }
-      if (!digestsEqual(sha256Hex(code), row.hash)) {
-        const attempts = db.bumpRecoveryAttempts(person.id);
-        if (attempts >= CODE_MAX_ATTEMPTS) {
-          db.setRecoveryLockout(person.id, isoAfter(LOCKOUT_MS));
-        }
-        return "bad";
-      }
-      // Success: one-time use, rotate the tail, reset the registry — the
-      // verifying device is remembered by the route (spec §6.1a: "then is
-      // remembered"; §6.2: "the page is yours again — a fresh link").
+      // Success: one-time use; the attempt/lockout account resets; the
+      // route remembers the verifying device. Wall verification leaves the
+      // current link and registry intact; tokenless recovery rotates the
+      // tail and resets the registry (spec §6.1a).
       db.deleteRecoveryCode(person.id);
-      const { url } = db.issueToken(person.id);
-      db.clearDevices(person.id);
+      db.resetRecoveryAttemptsForEmail(email);
       db.recordSystemEvent("code-completed", String(person.id), nowIso());
-      return { url };
+      if (opts.recovery === true) {
+        const { url } = db.issueToken(person.id);
+        db.clearDevices(person.id);
+        return { url };
+      }
+      return { verified: true };
     },
   };
 
   function isoAfter(ms: number): string {
     return new Date(clock.now() + ms).toISOString();
+  }
+
+  /** One more wrong attempt; at the cap, lock out from this clock instant. */
+  function bumpAttempt(email: string, now: number): void {
+    const attempts = db.bumpRecoveryAttemptsForEmail(email);
+    if (attempts >= CODE_MAX_ATTEMPTS) {
+      db.setRecoveryLockoutForEmail(email, new Date(now + LOCKOUT_MS).toISOString());
+    }
   }
 }
 

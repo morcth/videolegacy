@@ -28,7 +28,7 @@ import {
   rmSync,
   statSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import type { Config } from "./config.js";
 import type { Db, Person, TakeRow } from "./db.js";
 import { isRemuxShaped, probe, type Probe } from "./media.js";
@@ -115,8 +115,20 @@ interface RcloneResult {
   stderr: string;
 }
 
+/**
+ * Generous default bound for any rclone child (30 minutes): matches the
+ * ffmpeg watchdog's worst-case 60-minute-take scale, so a huge upload or
+ * slow OAuth refresh can finish, while a stuck process is eventually
+ * killed and releases the worker/backup path (final-review fix).
+ */
+export const RCLONE_TIMEOUT_MS = 30 * 60_000;
+
 /** Spawn rclone with process.env passed through (RCLONE_* env included). */
-function spawnRclone(args: string[], rclonePath?: string): Promise<RcloneResult> {
+function spawnRclone(
+  args: string[],
+  rclonePath?: string,
+  timeoutMs: number = RCLONE_TIMEOUT_MS,
+): Promise<RcloneResult> {
   const binary = resolveRclonePath(rclonePath);
   return new Promise<RcloneResult>((resolve, reject) => {
     const child = spawn(binary, args, {
@@ -125,6 +137,20 @@ function spawnRclone(args: string[], rclonePath?: string): Promise<RcloneResult>
     });
     let stdout = "";
     let stderr = "";
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+    const finishResolve = (value: RcloneResult): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      resolve(value);
+    };
+    const finishReject = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      reject(err);
+    };
     child.stdout.on("data", (chunk: Buffer) => {
       stdout += chunk.toString("utf8");
     });
@@ -132,16 +158,36 @@ function spawnRclone(args: string[], rclonePath?: string): Promise<RcloneResult>
       stderr += chunk.toString("utf8");
     });
     child.on("error", (err) => {
-      reject(new RcloneError(`${NO_RCLONE_HINT} (rclone spawn: ${err.message})`, null, stderr));
+      finishReject(new RcloneError(`${NO_RCLONE_HINT} (rclone spawn: ${err.message})`, null, stderr));
     });
     child.on("close", (code) => {
-      resolve({ code, stdout, stderr });
+      finishResolve({ code, stdout, stderr });
     });
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // already gone
+        }
+        finishReject(
+          new RcloneError(
+            `rclone ${args[0] ?? ""} timed out after ${timeoutMs} ms`,
+            null,
+            stderr,
+          ),
+        );
+      }, timeoutMs);
+    }
   });
 }
 
-async function runRcloneOrThrow(args: string[], rclonePath?: string): Promise<string> {
-  const res = await spawnRclone(args, rclonePath);
+async function runRcloneOrThrow(
+  args: string[],
+  rclonePath?: string,
+  timeoutMs?: number,
+): Promise<string> {
+  const res = await spawnRclone(args, rclonePath, timeoutMs);
   if (res.code !== 0) {
     const detail = res.stderr.trim() || res.stdout.trim();
     throw new RcloneError(
@@ -154,11 +200,20 @@ async function runRcloneOrThrow(args: string[], rclonePath?: string): Promise<st
 }
 
 /**
- * `rclone(args)` — child process, `RCLONE_*` env passthrough, stderr
- * captured on the rejected RcloneError for events. Resolves trimmed stdout.
+ * `rclone(args, {rclonePath?, timeoutMs?})` — child process, `RCLONE_*` env
+ * passthrough, stderr captured on the rejected RcloneError for events.
+ * Resolves trimmed stdout. Every spawn (incl. backupNightly) carries the
+ * RCLONE_TIMEOUT_MS default bound.
  */
-export async function rclone(args: string[]): Promise<string> {
-  return runRcloneOrThrow(args, process.env.RCLONE_PATH);
+export async function rclone(
+  args: string[],
+  options: { rclonePath?: string; timeoutMs?: number } = {},
+): Promise<string> {
+  return runRcloneOrThrow(
+    args,
+    options.rclonePath ?? process.env.RCLONE_PATH,
+    options.timeoutMs,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -381,6 +436,50 @@ export function mirrorRootFor(dataDir: string): string {
 }
 
 /**
+ * Validate a person's name as a single safe path component for the Drive
+ * layout and local mirror (final-review fix): no `/` or `\`, no NUL or
+ * control characters, not `.`/`..`, and no leading/trailing dot. Throws on
+ * unsafe input — the admin add-person route validates first with honest
+ * copy; this is the defence-in-depth check for every path builder.
+ */
+export function assertSafePersonName(name: string): void {
+  const unsafe =
+    name.trim() === "" ||
+    name.startsWith(".") ||
+    name.endsWith(".") ||
+    /[/\\\u0000-\u001f\u007f]/.test(name);
+  if (unsafe) {
+    throw new Error(
+      `unsafe person name ${JSON.stringify(name)}: a name cannot contain slashes or control characters, or start or end with a dot`,
+    );
+  }
+}
+
+/** True when `name` passes the single-component path-safety rule. */
+export function isSafePersonName(name: string): boolean {
+  try {
+    assertSafePersonName(name);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Contained mirror path: resolve `rel` under `mirrorRoot` and assert the
+ * result stays strictly inside the mirror root (defence-in-depth for both
+ * copy writes and the reconcile walk). Throws on any escape attempt.
+ */
+export function mirrorPathFor(mirrorRoot: string, rel: string): string {
+  const root = resolve(mirrorRoot);
+  const target = resolve(root, rel.replace(/^\/+/, ""));
+  if (!target.startsWith(root + sep)) {
+    throw new Error(`unsafe mirror path ${JSON.stringify(rel)}: escapes mirror root ${root}`);
+  }
+  return target;
+}
+
+/**
  * The real Drive implementation the pipeline receives (index.ts wires it).
  * The pipeline passes layout-relative paths (`Family Stories/...`);
  * `createDrive` prefixes the configured rclone remote and mirrors every
@@ -390,7 +489,7 @@ export function createDrive(cfg: Config): Drive {
   const prefix = cfg.rcloneRemote.endsWith(":") ? cfg.rcloneRemote : `${cfg.rcloneRemote}:`;
   const mirrorRoot = mirrorRootFor(cfg.dataDir);
   const toSpec = (remote: string): string => `${prefix}${remote.replace(/^\/+/, "")}`;
-  const toMirror = (remote: string): string => join(mirrorRoot, remote.replace(/^\/+/, ""));
+  const toMirror = (remote: string): string => mirrorPathFor(mirrorRoot, remote);
   return {
     async copyToDrive(local, remote) {
       await copyInternal(local, toSpec(remote), toMirror(remote), cfg.rclonePath);
@@ -446,6 +545,7 @@ export function remotePathFor(
   collision = 0,
 ): string {
   const name = typeof person === "string" ? person : person.name;
+  assertSafePersonName(name);
   const kind = take.kind === "voice" ? "voice" : "video";
   const stamp = driveStamp(take.started_at);
   const year = stamp.slice(0, 4);
@@ -535,7 +635,7 @@ export async function reconcileMirror(opts: ReconcileOptions): Promise<Reconcile
     expected.set(remotePathFor(person, take, "sidecar", p, collision), "sidecar");
 
     for (const rel of expected.keys()) {
-      const localPath = join(opts.mirrorRoot, rel);
+      const localPath = mirrorPathFor(opts.mirrorRoot, rel);
       const remoteSpec = joinRemote(opts.remoteRoot, rel);
       const localExists = existsSync(localPath);
       let remoteInfo: RemoteInfo | null;

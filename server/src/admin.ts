@@ -8,6 +8,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import type { Config } from "./config.js";
 import type { Db, Person } from "./db.js";
 import { CODE_TTL_MS, DEVICE_WALL_TUNABLE } from "./identity.js";
+import { isSafePersonName } from "./drive.js";
 import type { Notify } from "./notify.js";
 import { STUCK_PIPELINE_MS } from "./pipeline.js";
 import { Router } from "./router.js";
@@ -81,6 +82,13 @@ export function createAdminServer(deps: AdminDeps): Server {
       const emailRaw = typeof body.email === "string" ? body.email.trim() : "";
       if (name === "" || name.length > 200) {
         jsonReply(res, 400, { error: "a person needs a name" });
+        return;
+      }
+      if (!isSafePersonName(name)) {
+        jsonReply(res, 400, {
+          error:
+            "a name can't contain slashes or control characters, and can't start or end with a dot",
+        });
         return;
       }
       if (emailRaw !== "" && !isPlausibleEmail(emailRaw)) {
@@ -218,9 +226,17 @@ export function createAdminServer(deps: AdminDeps): Server {
     .add("GET", "/api/recovery-attempts", (_req, res) => {
       jsonReply(res, 200, { attempts: recoveryAttempts(db, clock) });
     })
-    .add("POST", "/api/digest/resend", async (_req, res) => {
+    .add("POST", "/api/digest/resend", async (req, res) => {
+      const body = await readJsonBody(req, res);
+      if (body === undefined) return;
+      const url = new URL(req.url ?? "/", "http://admin.local");
+      const force =
+        (isRecord(body) && body.force === true) ||
+        url.searchParams.get("force") === "true" ||
+        url.searchParams.get("force") === "1";
+      let result: Awaited<ReturnType<Notify["sendDigest"]>>;
       try {
-        await notify.sendDigest();
+        result = await notify.sendDigest({ force });
       } catch (err) {
         console.error(
           `admin digest resend failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -228,7 +244,11 @@ export function createAdminServer(deps: AdminDeps): Server {
         jsonReply(res, 500, { error: "the digest could not be sent right now" });
         return;
       }
-      jsonReply(res, 200, { ok: true });
+      if (result && result.sent === false) {
+        jsonReply(res, 200, { sent: false, reason: result.reason });
+        return;
+      }
+      jsonReply(res, 200, { sent: true });
     })
     .add("GET", "/api/tunables", (_req, res) => {
       jsonReply(res, 200, { tunables: effectiveTunables(db, cfg) });
@@ -462,7 +482,8 @@ function recoveryAttempts(db: Db, clock: Clock): RecoveryAttemptView[] {
   }
   const now = clock.now();
   for (const [personId, sentAt] of awaiting) {
-    const row = db.getRecoveryCode(personId);
+    const personEmail = db.getPerson(personId)?.email;
+    const row = personEmail === undefined ? undefined : db.getRecoveryAttemptsForEmail(personEmail);
     const locked =
       row?.locked_until !== undefined &&
       row.locked_until !== null &&
@@ -564,7 +585,7 @@ const ADMIN_PAGE = `<!doctype html>
 </form>
 
 <h2>Digest</h2>
-<button id="resend-digest">Resend digest</button>
+<button id="resend-digest">Send now (bypasses today's marker)</button>
 
 <script>
 (function () {
@@ -634,6 +655,7 @@ const ADMIN_PAGE = `<!doctype html>
         '<td><input type="email" data-email-id="' + esc(p.id) + '" value="' + esc(p.email || '') + '"> ' +
           '<button data-save-email="' + esc(p.id) + '">Save email</button></td>' +
         '<td><button data-resend="' + esc(p.id) + '">Re-send link</button> ' +
+          '<button data-revoke="' + esc(p.id) + '">Revoke</button> ' +
           '<button data-reissue="' + esc(p.id) + '">Revoke &amp; reissue</button></td>' +
         '<td>' + esc(p.deviceCount) + '</td>' +
         '</tr>';
@@ -644,8 +666,8 @@ const ADMIN_PAGE = `<!doctype html>
         var input = body.querySelector('[data-email-id="' + id + '"]');
         try {
           await api('/api/people/' + id + '/email', { method: 'PUT', body: { email: input.value } });
-          setStatus('Email saved.');
           await refresh();
+          setStatus('Email saved.');
         } catch (err) { setStatus(err.message); }
       });
     });
@@ -659,14 +681,24 @@ const ADMIN_PAGE = `<!doctype html>
         } catch (err) { setStatus(err.message); }
       });
     });
+    body.querySelectorAll('[data-revoke]').forEach(function (btn) {
+      btn.addEventListener('click', async function () {
+        var id = btn.getAttribute('data-revoke');
+        try {
+          await api('/api/people/' + id + '/revoke', { method: 'POST' });
+          await refresh();
+          setStatus('Link revoked; devices reset.');
+        } catch (err) { setStatus(err.message); }
+      });
+    });
     body.querySelectorAll('[data-reissue]').forEach(function (btn) {
       btn.addEventListener('click', async function () {
         var id = btn.getAttribute('data-reissue');
         try {
           var data = await api('/api/people/' + id + '/reissue', { method: 'POST' });
           showLink(data.url);
-          setStatus('New link issued; remembered devices reset.');
           await refresh();
+          setStatus('New link issued; remembered devices reset.');
         } catch (err) { setStatus(err.message); }
       });
     });
@@ -701,8 +733,8 @@ const ADMIN_PAGE = `<!doctype html>
         var id = btn.getAttribute('data-handled');
         try {
           await api('/api/delete-requests/' + id + '/handled', { method: 'POST' });
-          setStatus('Marked handled (the take itself is untouched).');
           await refresh();
+          setStatus('Marked handled (the take itself is untouched).');
         } catch (err) { setStatus(err.message); }
       });
     });
@@ -724,8 +756,8 @@ const ADMIN_PAGE = `<!doctype html>
     try {
       var data = await api('/api/people', { method: 'POST', body: { name: name, email: email } });
       showLink(data.url);
-      setStatus('Person added. Text them the link above.');
       await refresh();
+      setStatus('Person added. Text them the link above.');
     } catch (err) { setStatus(err.message); }
   });
   document.getElementById('tunables-form').addEventListener('submit', async function (event) {
@@ -735,14 +767,18 @@ const ADMIN_PAGE = `<!doctype html>
         method: 'PUT',
         body: { 'identity.device_wall': document.getElementById('device-wall').checked }
       });
-      setStatus('Tunables saved.');
       await refresh();
+      setStatus('Tunables saved.');
     } catch (err) { setStatus(err.message); }
   });
   document.getElementById('resend-digest').addEventListener('click', async function () {
     try {
-      await api('/api/digest/resend', { method: 'POST' });
-      setStatus('Digest resend requested (same-day repeats are skipped safely).');
+      var data = await api('/api/digest/resend', { method: 'POST', body: { force: true } });
+      if (data && data.sent === true) {
+        setStatus('Digest sent now (bypassed today\\'s marker).');
+      } else {
+        setStatus('Digest not sent: ' + (data && data.reason ? data.reason : 'unknown reason'));
+      }
     } catch (err) { setStatus(err.message); }
   });
 })();

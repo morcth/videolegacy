@@ -42,10 +42,24 @@
  */
 
 /**
+ * Cadence constants (final-review fix for the shared per-IP bucket /
+ * overload finding): assemble captured chunks and post at most every ~3 s
+ * or ~1 MiB, whichever comes first, so one recorder sends roughly 20
+ * chunk POSTs + 4 heartbeats per minute. flush()/pagehide still drain
+ * everything immediately.
+ */
+export const BATCH_INTERVAL_MS = 3_000;
+export const BATCH_BYTES = 1024 * 1024;
+/** The server's distinguishable daily-byte-cap 429 marker. */
+export const DAILY_LIMIT_ERROR = "daily-cap";
+
+/**
  * @typedef {object} PostResult
  * @property {number} status     HTTP status of the chunk PUT.
  * @property {number} nextOffset The server's byte offset after the request
  *   (200: its new end; 409: its true current end; 410: ignored).
+ * @property {string} [error]    Server error marker on a non-protocol
+ *   status (e.g. "daily-cap" on a 429).
  */
 
 /**
@@ -69,6 +83,13 @@
  * @property {() => void} onOverflow Fired exactly once, when accepting a push
  *   would put bufferedBytes over capBytes. The page stops recording and
  *   finalizes; the queue itself keeps retrying whatever it already holds.
+ * @property {() => void} [onDailyLimit] Fired exactly once when the server
+ *   answers 429 with the daily-cap marker; the page shows the daily-limit
+ *   copy (not the "internet paused" overflow path) and the queue ends.
+ * @property {number} [batchIntervalMs] Post cadence interval; default
+ *   {@link BATCH_INTERVAL_MS} (0 = drain immediately, used by tests).
+ * @property {number} [batchBytes] Early-send byte threshold; default
+ *   {@link BATCH_BYTES}.
  * @property {BackoffFn} [backoffMs] Milliseconds to wait before retry N;
  *   default {@link defaultBackoffMs}. Tests inject () => 0.
  * @property {Sha256HexFn} [sha256Hex] Batch digest; default
@@ -133,18 +154,21 @@ export async function defaultSha256Hex(buf) {
 
 /**
  * Map a chunk-route status to a queue action. 200/409/410 are the
- * protocol; 429 and 5xx are transient (retry); any other 4xx is a
- * persistent refusal of the request as constituted (end the queue) —
- * retrying the same bytes cannot make the server accept them.
+ * protocol; 429 with the daily-cap marker is terminal for the day (show
+ * the daily-limit copy, stop sending); other 429 and 5xx are transient
+ * (retry); any other 4xx is a persistent refusal of the request as
+ * constituted (end the queue) — retrying the same bytes cannot make the
+ * server accept them.
  *
  * @param {number} status
- * @returns {"ack" | "resync" | "gone" | "retry" | "stop"}
+ * @param {string} [error]
+ * @returns {"ack" | "resync" | "gone" | "retry" | "stop" | "daily-cap"}
  */
-function classifyStatus(status) {
+function classifyStatus(status, error) {
   if (status === 200) return "ack";
   if (status === 409) return "resync";
   if (status === 410) return "gone";
-  if (status === 429) return "retry";
+  if (status === 429) return error === DAILY_LIMIT_ERROR ? "daily-cap" : "retry";
   if (status >= 400 && status < 500) return "stop";
   return "retry"; // 5xx, odd 3xx/2xx from proxies — transient by convention
 }
@@ -159,6 +183,9 @@ export function createUploadQueue(opts) {
   const maxBatchBytes = opts.maxBatchBytes;
   const capBytes = opts.capBytes;
   const onOverflow = opts.onOverflow;
+  const onDailyLimit = opts.onDailyLimit ?? (() => {});
+  const batchIntervalMs = opts.batchIntervalMs ?? BATCH_INTERVAL_MS;
+  const batchBytes = opts.batchBytes ?? BATCH_BYTES;
   const backoffMs = opts.backoffMs ?? defaultBackoffMs;
   const sha256Hex = opts.sha256Hex ?? defaultSha256Hex;
 
@@ -173,6 +200,13 @@ export function createUploadQueue(opts) {
   let ended = false; // stop() or a server-side end — no POST ever again
   let overflowed = false;
   let pumping = false;
+  /** True while a flush() request wants the cadence bypassed until drained. */
+  let forceDrain = false;
+  /** Timestamp when the next cadence-delayed batch becomes eligible. */
+  let nextPostAt = null;
+  /** Wake switch for a pump waiting out the cadence interval. */
+  let waitResolve = null;
+  let waitTimer = null;
   /** @type {Set<() => void>} */
   const flushers = new Set();
 
@@ -181,12 +215,27 @@ export function createUploadQueue(opts) {
     flushers.clear();
   }
 
+  /** Resolve a cadence wait early (flush/stop/byte-threshold). */
+  function wakeWait() {
+    if (waitResolve === null) return;
+    if (waitTimer !== null) {
+      clearTimeout(waitTimer);
+      waitTimer = null;
+    }
+    const resolve = waitResolve;
+    waitResolve = null;
+    resolve();
+  }
+
   /** End the queue: no further POSTs, memory freed, flushes settle. */
   function endQueue() {
     ended = true;
     fifo.length = 0;
     buffered = 0;
     inFlight = null;
+    forceDrain = false;
+    nextPostAt = null;
+    wakeWait();
     settleFlushers();
   }
 
@@ -268,6 +317,26 @@ export function createUploadQueue(opts) {
   }
 
   /**
+   * Wait for the batch cadence interval unless a flush is forcing a drain,
+   * the byte threshold is already met, or cadence is disabled (0).
+   */
+  function waitForCadence() {
+    if (ended || forceDrain || batchIntervalMs <= 0) return Promise.resolve();
+    if (buffered >= batchBytes) return Promise.resolve();
+    const now = Date.now();
+    if (nextPostAt === null) nextPostAt = now + batchIntervalMs;
+    if (now >= nextPostAt) return Promise.resolve();
+    return new Promise((resolve) => {
+      waitResolve = resolve;
+      waitTimer = setTimeout(() => {
+        waitTimer = null;
+        waitResolve = null;
+        resolve();
+      }, Math.max(0, nextPostAt - now));
+    });
+  }
+
+  /**
    * The sequential uploader: one POST at a time, forever while there is
    * anything to send. Started by push() and re-runs to completion on its
    * own; the outer catch converts a queue-internal failure into a clean
@@ -279,10 +348,26 @@ export function createUploadQueue(opts) {
       while (!ended) {
         if (inFlight === null) {
           if (fifo.length === 0) {
+            nextPostAt = null;
+            forceDrain = false;
             settleFlushers(); // drained: everything pushed so far is acked
             return;
           }
+          // Only actually wait when the cadence says so; the immediate
+          // paths (batchIntervalMs 0, flush forcing, byte threshold) take
+          // the batch synchronously before any await (existing contract).
+          const now = Date.now();
+          if (!ended && !forceDrain && batchIntervalMs > 0 && buffered < batchBytes) {
+            if (nextPostAt === null) nextPostAt = now + batchIntervalMs;
+            if (now < nextPostAt) {
+              await waitForCadence();
+              if (ended) return;
+              if (inFlight !== null) continue;
+              if (fifo.length === 0) continue;
+            }
+          }
           takeBatch();
+          if (batchIntervalMs > 0) nextPostAt = Date.now() + batchIntervalMs;
         }
         const batch = /** @type {{blob: Blob, start: number, digest: string | null}} */ (inFlight);
         // The digest await sits OUTSIDE the inner try on purpose: a
@@ -298,9 +383,17 @@ export function createUploadQueue(opts) {
             "x-sha256": batch.digest,
           });
           if (ended) return; // stop() won the race; the response is discarded
-          const action = classifyStatus(res.status);
+          const action = classifyStatus(res.status, res.error);
           if (action === "ack" || action === "resync") {
             advanceTo(res.nextOffset);
+          } else if (action === "daily-cap") {
+            try {
+              onDailyLimit(); // page shows the daily-limit copy, not overload
+            } catch {
+              // a throwing page callback must not break queue cleanup
+            }
+            endQueue();
+            return;
           } else if (action === "gone" || action === "stop") {
             endQueue();
             return;
@@ -352,11 +445,14 @@ export function createUploadQueue(opts) {
         fifo.push({ blob, size: blob.size });
       }
       buffered += blob.size;
+      if (buffered >= batchBytes) wakeWait();
       if (!pumping) void pump();
     },
 
     flush() {
       if (ended || (inFlight === null && fifo.length === 0)) return Promise.resolve();
+      forceDrain = true;
+      wakeWait();
       return new Promise((resolve) => {
         flushers.add(resolve);
       });

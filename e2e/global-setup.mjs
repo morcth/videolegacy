@@ -6,11 +6,12 @@
  *   3. seed one person + one active token via the real `Db`,
  *   4. boot the compiled server (`dist/server/src/index.js`) with env —
  *      the same env surface production uses (PORT/ADMIN_PORT/DATA_DIR/
- *      DB_PATH/BASE_URL/RCLONE_CONFIG/RCLONE_REMOTE), with a throwaway
+ *      DB_PATH/BASE_URL/RCLONE_CONFIG/RCLONE_REMOTE + a short
+ *      BACKSTOP_MINUTES for the literal-reload spec), with a throwaway
  *      rclone config pointing a local alias remote at <runDir>/drive (no
- *      credentials — Task 10's real drive path runs end-to-end; the local
- *      backend cannot create public links, so the link step exercises the
- *      pinned not-supported retryable failure),
+ *      credentials — Task 10's real drive path runs end-to-end). A tiny
+ *      wrapper delegates every rclone subcommand except `link` (which
+ *      returns a deterministic URL) so e2e takes reach terminal `saved`;
  *   5. wait for /api/health,
  *   6. hand the runtime to the specs via process.env
  *      VIDEOLEGACY_E2E_RUNTIME (the documented globalSetup→tests channel;
@@ -22,7 +23,7 @@
  * crashed run can never collide with (or be mistaken for) this one.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -59,6 +60,18 @@ export default async function globalSetup() {
       `e2e rclone config create failed: ${rcloneSetup.stderr || String(rcloneSetup.error)}`,
     );
   }
+  // The local alias backend cannot create public links, which would force
+  // every e2e take into the failed-share terminal state. Wrap the real
+  // binary so only `rclone link` gets a deterministic synthetic URL; every
+  // other subcommand (version/copyto/lsjson/...) delegates to the real
+  // pinned rclone. This lets the reload spec assert the terminal `saved`
+  // disposition without changing production code.
+  const rcloneWrapper = join(runDir, "rclone-e2e");
+  writeFileSync(
+    rcloneWrapper,
+    `#!/bin/sh\nif [ "$1" = "link" ]; then\n  printf '%s\\n' "https://drive.example/e2e-link"\n  exit 0\nfi\nexec '${rclone.replace(/'/g, "'\\''")}' "$@"\n`,
+  );
+  chmodSync(rcloneWrapper, 0o755);
 
   // Seed via the real store: one person, one active link. The token is
   // minted by Db.issueToken and only its sha256 is stored — the raw token
@@ -85,9 +98,14 @@ export default async function globalSetup() {
       BASE_URL: baseUrl,
       RCLONE_CONFIG: rcloneConfig,
       RCLONE_REMOTE: "e2e",
-      // Explicitly use the resolved binary (the dev-host fallback path is
-      // not on PATH); empty for a PATH-installed production image.
-      RCLONE_PATH: rclone === "rclone" ? "" : rclone,
+      // The wrapper delegates everything except `link` to the resolved
+      // binary (the dev-host fallback path is not on PATH).
+      RCLONE_PATH: rcloneWrapper,
+      // Short finalize backstop for the literal-reload spec: the unload
+      // path's flush may not resolve before Chromium tears the page down,
+      // so the take stays open and the backstop finalizes the intact
+      // stream from what landed (the spec §6.3 contract).
+      BACKSTOP_MINUTES: "1",
       // Task 11: empty SMTP/Telegram config — the e2e server constructs the
       // real notify wiring, and unconfigured mail is an honest no-op (no
       // real sends, no network, no slowdown). Real credentials are a Task 13

@@ -219,13 +219,14 @@ interface TakeDbRow {
   mime: string | null;
   watch_url: string | null;
   duration: number | null;
+  device: string | null;
 }
 
 function takeRow(f: Env, takeId: string): TakeDbRow | undefined {
   return withRaw(f, (raw) =>
     raw
       .prepare(
-        "SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url, duration FROM takes WHERE id = ?",
+        "SELECT id, person_id, kind, status, started_at, bytes, mime, watch_url, duration, device FROM takes WHERE id = ?",
       )
       .get(takeId),
   ) as TakeDbRow | undefined;
@@ -372,6 +373,29 @@ test("POST /api/takes creates an open take: 201 {takeId, nextOffset: 0}, no file
     assert.equal(status.status, 200);
     assert.deepEqual(status.json(), { status: "open" });
     assert.equal(status.cacheControl, "no-store");
+  });
+});
+
+test("POST /api/takes accepts an optional compact device descriptor and stores it", async () => {
+  await withServer(async (f) => {
+    const withDevice = await postTake(f, {
+      token: f.token,
+      kind: "video",
+      device: "Linux x86_64 · Chrome",
+    });
+    assert.equal(withDevice.status, 201, withDevice.body);
+    const { takeId } = withDevice.json() as { takeId: string };
+    assert.equal(takeRow(f, takeId)?.device, "Linux x86_64 · Chrome");
+
+    const withoutDevice = await postTake(f, { token: f.token, kind: "voice" });
+    assert.equal(withoutDevice.status, 201);
+    const noDeviceId = (withoutDevice.json() as { takeId: string }).takeId;
+    assert.equal(takeRow(f, noDeviceId)?.device, null, "device is optional");
+
+    const nonString = await postTake(f, { token: f.token, kind: "video", device: 42 });
+    assert.equal(nonString.status, 201);
+    const nonStringId = (nonString.json() as { takeId: string }).takeId;
+    assert.equal(takeRow(f, nonStringId)?.device, null, "non-string descriptor is ignored");
   });
 });
 
@@ -743,7 +767,7 @@ test("the 21st take of a UTC day is refused with the pinned copy; yesterday neve
   });
 });
 
-test("the 2 GB/day byte cap → 429 with the plain copy; nothing is written", async () => {
+test("the 2 GB/day byte cap → 429 with the daily-cap marker; nothing is written", async () => {
   await withServer(async (f) => {
     const takeId = await createTakeHttp(f);
     // a sibling open take today already holds all but 4 bytes of the budget
@@ -756,7 +780,8 @@ test("the 2 GB/day byte cap → 429 with the plain copy; nothing is written", as
     });
     const res = await putChunk(f, takeId, 0, Buffer.from("12345"));
     assert.equal(res.status, 429, `expected 429, got ${res.status}`);
-    assert.equal(res.body, DAILY_LIMIT_BODY);
+    assert.deepEqual(JSON.parse(res.body), { error: "daily-cap" });
+    assert.match(res.contentType ?? "", /^application\/json/);
     assert.equal(res.cacheControl, "no-store");
     assert.ok(!existsSync(takeFile(f, takeId)), "a refused body never reaches the file");
   });
@@ -1012,7 +1037,7 @@ test("the crash window's orphaned bytes count against the day's budget → 429 o
     // budget over
     const res = await putChunk(f, takeId, 8, Buffer.from("12345"));
     assert.equal(res.status, 429, `expected 429, got ${res.status}: ${res.body}`);
-    assert.equal(res.body, DAILY_LIMIT_BODY);
+    assert.deepEqual(JSON.parse(res.body), { error: "daily-cap" });
     assert.equal(res.cacheControl, "no-store");
     // the refused append committed nothing
     assert.equal(takeRow(f, takeId)?.bytes, 0);
@@ -1106,7 +1131,7 @@ test("the byte-cap check precedes the offset check: a stale offset under an exha
     // offset 2 is stale (a 409 alone) — the exhausted budget wins instead
     const res = await putChunk(f, takeId, 2, Buffer.from("zz"));
     assert.equal(res.status, 429);
-    assert.equal(res.body, DAILY_LIMIT_BODY);
+    assert.deepEqual(JSON.parse(res.body), { error: "daily-cap" });
     // and the refused request never touched the file
     assert.deepEqual(readFileSync(takeFile(f, takeId)), Buffer.from("abcde"));
   });

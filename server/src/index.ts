@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { once } from "node:events";
 import type { Server } from "node:http";
+import { dirname } from "node:path";
 import { loadConfig } from "./config.js";
 import { openDb } from "./db.js";
 import { createHttpServer } from "./http.js";
@@ -10,19 +11,23 @@ import {
   RECONCILE_LAST_DAY_KEY,
   createNotify,
   digestSentOn,
+  isDigestConfigured,
   isMondayDigestDue,
   isNightlyBackupWindow,
   localDayKey,
+  noteDigestUnconfiguredOnce,
   recordReconcileFailureOnce,
+  recordRcloneMissingOnce,
 } from "./notify.js";
 import { createPipeline, createPipelineWorker } from "./pipeline.js";
 import { realClock } from "./timers.js";
 
 const cfg = loadConfig(process.env);
 
-// openDb creates the db file but not its directory (Task 1 ruling) — and
-// dataDir also roots take files and the mirror from Task 3 on.
+// openDb creates the db file but not its directory — create both the data
+// root (take files + mirror) and DB_PATH's parent (e.g. a nested volume path).
 mkdirSync(cfg.dataDir, { recursive: true });
+mkdirSync(dirname(cfg.dbPath), { recursive: true });
 
 // The admin token doubles as the key material for the encrypted-at-rest
 // current-link store (Task 12's zero-friction re-send-link); when the env
@@ -40,8 +45,9 @@ const rcloneStatus = checkRclone(cfg.rclonePath);
 if (!rcloneStatus.available) {
   console.error(`videolegacy: ${rcloneStatus.message}`);
   try {
-    db.recordSystemEvent(
-      "rclone-missing",
+    recordRcloneMissingOnce(
+      db,
+      localDayKey(realClock.now()),
       rcloneStatus.message ?? null,
       new Date(realClock.now()).toISOString(),
     );
@@ -110,16 +116,24 @@ try {
   // its boot tick sweeps the finalizing backlog a restart left behind, and
   // a failed boot leaves it — interval and all — completely dormant.
   worker.start();
+  // The backstop sweep is idempotent; production's default 30-minute window
+  // sweeps every 60 s. Scaling the interval down for a deliberately short
+  // BACKSTOP_MINUTES (the e2e fixture's 1 minute) keeps its tests bounded
+  // without changing the production cadence.
+  const backstopSweepMs = Math.min(
+    60_000,
+    Math.max(1_000, Math.floor((cfg.limits.backstopMinutes * 60_000) / 4)),
+  );
   setInterval(() => {
     try {
       ingest.autoFinalizeStale(cfg.limits.backstopMinutes);
     } catch (err) {
-      // The sweep is idempotent — log and let the next 60 s tick retry.
+      // The sweep is idempotent — log and let the next tick retry.
       // A sweep error (a throwing pipeline hook, once Task 9 wires one)
       // must never take the process down.
       console.error(`backstop sweep failed: ${err instanceof Error ? err.message : String(err)}`);
     }
-  }, 60_000);
+  }, backstopSweepMs);
 
   // Task 11 schedules — registered only after both binds succeed (Task 4's
   // discipline: a failed boot leaves no timer holding the loop), each
@@ -170,6 +184,13 @@ try {
             // containment: the digest still goes out below
           }
         }
+      }
+      if (!isDigestConfigured(cfg)) {
+        // Unconfigured mail must not log a skip every minute all Monday;
+        // dedupe the log per local day while leaving the digest marker unset
+        // so a later configured tick still sends.
+        noteDigestUnconfiguredOnce(db, day, (line) => console.log(line));
+        return;
       }
       await notify.sendDigest();
     } catch (err) {

@@ -68,7 +68,11 @@ export const DAILY_BYTES_LIMIT = 2 * 1024 * 1024 * 1024;
 const JOURNAL_KEEP = 8;
 
 export interface Ingest {
-  createTake(personId: number, kind: "video" | "voice"): CreateTakeResult;
+  createTake(
+    personId: number,
+    kind: "video" | "voice",
+    device?: string | null,
+  ): CreateTakeResult;
   appendChunk(takeId: string, offset: number, body: Buffer, sha256: string): Promise<AppendResult>;
   getTakeStatus(takeId: string): TakeStatusResult;
   heartbeat(takeId: string): HeartbeatResult;
@@ -144,7 +148,11 @@ class IngestStore implements Ingest {
     this.takesDir = join(dataDir, "takes");
   }
 
-  createTake(personId: number, kind: "video" | "voice"): CreateTakeResult {
+  createTake(
+    personId: number,
+    kind: "video" | "voice",
+    device?: string | null,
+  ): CreateTakeResult {
     if (this.db.takesTodayCount(personId, utcDay()) >= DAILY_TAKE_LIMIT) {
       return { limited: true };
     }
@@ -158,6 +166,7 @@ class IngestStore implements Ingest {
       // creation initializes liveness: a take that is never heartbeated
       // goes stale 30 minutes after it started, not after it was created
       lastSeenAt: this.clockIso(),
+      device: compactDeviceDescriptor(device),
     });
     return { take, nextOffset: 0 };
   }
@@ -361,6 +370,13 @@ class IngestStore implements Ingest {
       this.dirEnsured = true;
     }
   }
+}
+
+/** Optional compact device descriptor: trimmed, control-free, ≤120 chars. */
+function compactDeviceDescriptor(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, 120);
+  return cleaned === "" ? null : cleaned;
 }
 
 /** The current UTC day as `YYYY-MM-DD` — the daily limits' grouping key. */

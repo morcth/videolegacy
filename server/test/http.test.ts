@@ -35,10 +35,13 @@ interface Servers {
 type Fixture = Env & Servers;
 
 /** Every test gets its own throwaway db, its own ports, and fresh rate-limit state. */
-async function withServer(fn: (f: Fixture) => void | Promise<void>): Promise<void> {
+async function withServer(
+  fn: (f: Fixture) => void | Promise<void>,
+  opts: { log?: (line: string) => void } = {},
+): Promise<void> {
   const env = makeEnv();
   try {
-    const servers = await startServers(env.db, env.dir);
+    const servers = await startServers(env.db, env.dir, opts.log);
     try {
       await fn({ ...env, ...servers });
     } finally {
@@ -64,8 +67,17 @@ function cfgFor(dir: string): Config {
   return { ...loadConfig({}), dbPath: join(dir, "test.db"), dataDir: dir };
 }
 
-async function startServers(db: Db, dir: string): Promise<Servers> {
-  const { publicServer, adminServer } = createHttpServer({ db, cfg: cfgFor(dir), dataDir: dir });
+async function startServers(
+  db: Db,
+  dir: string,
+  log?: (line: string) => void,
+): Promise<Servers> {
+  const { publicServer, adminServer } = createHttpServer({
+    db,
+    cfg: cfgFor(dir),
+    dataDir: dir,
+    ...(log === undefined ? {} : { log }),
+  });
   try {
     const publicPort = await listenOnEphemeral(publicServer);
     const adminPort = await listenOnEphemeral(adminServer);
@@ -457,6 +469,60 @@ test("a scan of distinct unknown tokens is limited per IP at the same 60/min", a
     // nothing to key a per-token bucket on — one shared IP bucket trips instead
     assert.equal(limited, 1);
   });
+});
+
+test("take-scoped routes use a per-take bucket: take A's 60/min never starves take B or token routes", async () => {
+  await withServer(async (f) => {
+    seedTake(f.dir, {
+      id: "takeLimiterA00001",
+      personId: f.person.id,
+      status: "saved",
+      startedAt: "2026-12-13T10:00:00.000Z",
+    });
+    seedTake(f.dir, {
+      id: "takeLimiterB00001",
+      personId: f.person.id,
+      status: "saved",
+      startedAt: "2026-12-13T10:01:00.000Z",
+    });
+    let allowedA = 0;
+    let limitedA = 0;
+    for (let i = 0; i < 61; i++) {
+      const res = await get(`${f.publicUrl}/api/takes/takeLimiterA00001`);
+      if (res.status === 200) allowedA++;
+      else if (res.status === 429) limitedA++;
+      else assert.fail(`unexpected status ${res.status}`);
+    }
+    assert.equal(allowedA, 60, "take A gets its own 60/min bucket");
+    assert.equal(limitedA, 1);
+    // take B has its own bucket and is unaffected
+    const b = await get(`${f.publicUrl}/api/takes/takeLimiterB00001`);
+    assert.equal(b.status, 200, "take B is not starved by take A's exhausted bucket");
+    // token routes and the remaining tokenless surface are unaffected too
+    const personRes = await get(`${f.publicUrl}/api/person?token=${f.token}`);
+    assert.equal(personRes.status, 200);
+    const unknownRes = await get(`${f.publicUrl}/api/person?token=no-such-token-00000000`);
+    assert.equal(unknownRes.status, 404, "the shared IP bucket is not this request's bucket");
+  });
+});
+
+test("error logger redacts ?token= query values (raw token never reaches the log)", async () => {
+  const logs: string[] = [];
+  await withServer(
+    async (f) => {
+      const victim = f.db as unknown as { lookupToken: () => never };
+      victim.lookupToken = () => {
+        throw new Error("boom");
+      };
+      const res = await get(`${f.publicUrl}/api/person?token=super-secret-token&x=1`);
+      assert.equal(res.status, 500);
+      const joined = logs.join("\n");
+      assert.ok(joined.includes("token=[redacted]"), `expected redacted token, got: ${joined}`);
+      assert.ok(!joined.includes("super-secret-token"), "raw token must not appear in logs");
+      assert.ok(joined.includes("x=1"), "non-secret query params survive");
+    },
+    { log: (line) => logs.push(line) },
+  );
 });
 
 test("statics serve from web/ with Content-Type by extension; missing files 404", async () => {

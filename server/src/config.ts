@@ -60,10 +60,6 @@ export interface Config {
   limits: {
     /** Max accepted request body for a chunk upload (spec I5). */
     maxBodyBytes: number;
-    /** Client-side queue cap before the polite stop (spec I1). */
-    queueCapBytes: number;
-    /** Hard cap on a single take's length, minutes. */
-    takeCapMinutes: number;
     /** Finalize a take silent for this long, minutes (spec §6.3). */
     backstopMinutes: number;
   };
@@ -130,8 +126,6 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     },
     limits: {
       maxBodyBytes: intOr(env.MAX_BODY_BYTES, 15_728_640),
-      queueCapBytes: intOr(env.QUEUE_CAP_BYTES, 30_000_000),
-      takeCapMinutes: intOr(env.TAKE_CAP_MINUTES, 60),
       backstopMinutes: intOr(env.BACKSTOP_MINUTES, 30),
     },
   };
