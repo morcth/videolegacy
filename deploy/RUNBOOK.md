@@ -61,6 +61,20 @@ Spec: `docs/superpowers/specs/2026-12-13-videolegacy-design.md` (§6.5,
 - **Politeness limits** (§6.8): server container `cpus: "1.5"`,
   `mem_limit: 1g`; ffmpeg runs under `nice -n 19 ionice -c 3 … -threads
   2`; rclone uploads use `--transfers 1 --drive-chunk-size 8M`.
+- **Security note — credentials/backups live OUTSIDE the repo, plus an
+  ignore belt:**
+  - (a) Every runbook credential and backup path is outside the repo:
+    throwaway and production rclone configs live in
+    `$HOME/.config/videolegacy/` (`rclone-verify.conf`, `rclone.conf`);
+    volume backup tarballs live in `$HOME/backups/`
+    (`videolegacy-data.tgz`, `videolegacy-db.tgz`). `deploy/.env` (the
+    only credential-bearing file inside the tree) is gitignored.
+  - (b) Belt-and-suspenders: both `.gitignore` and `.dockerignore` ignore
+    `rclone.conf`, `rclone-verify.conf`, and `*.tgz` at the repo root AND
+    anywhere (`**/rclone.conf`, `**/rclone-verify.conf`, `**/*.tgz`), so
+    a manual deviation from the runbook still cannot be committed or
+    shipped in a Docker build context. `.env` and `deploy/.env` are
+    ignored by both as well.
 
 ### Ingress trust ruling — final disposition (v1)
 
@@ -159,6 +173,12 @@ a clean checkout). Variables:
 are fixed by the compose `environment:` block; `deploy/.env`'s `ADMIN_PORT`
 is the host bind port.
 
+**Prerequisites / minimum Compose version:** Docker Engine with Docker
+Compose **v2.24 or newer** — the optional long-syntax `env_file: {path:
+..., required: false}` in `deploy/docker-compose.yml` requires Compose
+≥2.24 (check with `docker compose version`). `deploy/verify.sh` also uses
+Node 26 on the host for its port/JSON helpers.
+
 **Local preflight (before anything real):**
 
 ```sh
@@ -210,11 +230,14 @@ that exact layout at the archive account's My Drive root, leave
 confinement boundary; do not point it at a shared/other account or
 "Computers" folder). If you deliberately want an extra wrapper folder,
 create it in the archive account, set `root_folder_id` to its folder ID
-via `rclone config update gdrive root_folder_id <FOLDER_ID>`, and know
-that files then land at `<wrapper>/Family Stories/...` — verify BOTH the
-remote root and the actual path in Step 9. Evidence: `rclone config show
-gdrive` shows `root_folder_id` empty (or the intentional ID), and after
-the first take `rclone lsd gdrive:` lists `Family Stories` at top level.
+via `rclone config update --config "$HOME/.config/videolegacy/rclone.conf"
+gdrive root_folder_id <FOLDER_ID>`, and know that files then land at
+`<wrapper>/Family Stories/...` — verify BOTH the remote root and the
+actual path in Step 9. Evidence: `rclone config show --config
+"$HOME/.config/videolegacy/rclone.conf" gdrive` shows `root_folder_id`
+empty (or the intentional ID), and after the first take
+`rclone --config "$HOME/.config/videolegacy/rclone.conf" lsd gdrive:`
+lists `Family Stories` at top level.
 
 ---
 
@@ -227,15 +250,20 @@ Google Drive, including the three Task-10 assumptions: `lsjson --stat
 --hash` exposes `md5`, `rclone link` returns a public URL, and `copyto`
 with the pinned flags lands the exact §6.5 path.
 
-1. Build the image and create an rclone config on your laptop (rclone
-   with a browser works best for the OAuth dance; official rclone
-   downloads are fine — the config file format is shared with the
-   image's distro rclone):
+1. Build the image and create an rclone config on your laptop. Use any
+   current rclone on the laptop for the browser OAuth dance — **laptop
+   rclone is host-only tooling and never ships** (the production binary
+   is the image's distro rclone `1.60.1+dfsg-4`, sweep-rowed in the plan;
+   the dev-host test recipe pins v1.76.1). The config file format is
+   shared with the image's distro rclone, and every check below runs
+   through the image's distro binary. Keep the credential **outside the
+   repo** in `$HOME/.config/videolegacy/`:
 
    ```sh
+   mkdir -p "$HOME/.config/videolegacy"
    docker compose -f deploy/docker-compose.yml build server
-   # on the laptop (install rclone if needed):
-   rclone config --config ./rclone-verify.conf
+   # on the laptop (host-only tooling; install rclone if needed):
+   rclone config --config "$HOME/.config/videolegacy/rclone-verify.conf"
    #   n) new remote → name: gdrive
    #   storage: drive
    #   client_id / client_secret: from Step 1
@@ -245,15 +273,18 @@ with the pinned flags lands the exact §6.5 path.
    #   shared drive: n
    ```
 
-   (For a headless server later you can run the same flow on a laptop
-   and copy the resulting `rclone.conf`; see Step 8.)
+   The resulting file is `$HOME/.config/videolegacy/rclone-verify.conf`
+   (outside the repo; `.gitignore`/`.dockerignore` also belt-and-suspenders
+   ignore `rclone-verify.conf` anywhere). For the production archive
+   account later, use the same out-of-repo pattern with
+   `$HOME/.config/videolegacy/rclone.conf`; see Step 8.
 
 2. Test with the **image's distro rclone** (mount the config read-only):
 
    ```sh
-   docker run --rm -v "$PWD/rclone-verify.conf:/tmp/rclone.conf:ro" \
+   docker run --rm -v "$HOME/.config/videolegacy/rclone-verify.conf:/tmp/rclone.conf:ro" \
      --entrypoint rclone videolegacy-server:local --config /tmp/rclone.conf version
-   docker run --rm -v "$PWD/rclone-verify.conf:/tmp/rclone.conf:ro" \
+   docker run --rm -v "$HOME/.config/videolegacy/rclone-verify.conf:/tmp/rclone.conf:ro" \
      --entrypoint rclone videolegacy-server:local --config /tmp/rclone.conf lsd gdrive:
    ```
 
@@ -265,15 +296,18 @@ with the pinned flags lands the exact §6.5 path.
    pipeline uses (`--transfers 1 --drive-chunk-size 8M`):
 
    ```sh
-   # create a 2-second sample if needed:
-   docker run --rm -v "$PWD:/work" --entrypoint ffmpeg videolegacy-server:local \
+   # create a 2-second sample if needed (kept outside the repo):
+   docker run --rm -v "$HOME/.config/videolegacy:/work" --entrypoint ffmpeg videolegacy-server:local \
      -f lavfi -i testsrc=size=320x240:rate=15 -t 2 -f lavfi -i sine=frequency=440 \
      -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest /work/sample.mp4
-   docker run --rm -v "$PWD/rclone-verify.conf:/tmp/rclone.conf:ro" -v "$PWD/sample.mp4:/tmp/sample.mp4:ro" \
+   docker run --rm \
+     -v "$HOME/.config/videolegacy/rclone-verify.conf:/tmp/rclone.conf:ro" \
+     -v "$HOME/.config/videolegacy/sample.mp4:/tmp/sample.mp4:ro" \
      --entrypoint rclone videolegacy-server:local --config /tmp/rclone.conf \
      copyto /tmp/sample.mp4 "gdrive:Family Stories/Verify Person/2026/2026-12-14 1200 — video.mp4" \
      --transfers 1 --drive-chunk-size 8M
-   docker run --rm -v "$PWD/rclone-verify.conf:/tmp/rclone.conf:ro" \
+   docker run --rm \
+     -v "$HOME/.config/videolegacy/rclone-verify.conf:/tmp/rclone.conf:ro" \
      --entrypoint rclone videolegacy-server:local --config /tmp/rclone.conf \
      lsl "gdrive:Family Stories/Verify Person/2026"
    ```
@@ -286,21 +320,24 @@ with the pinned flags lands the exact §6.5 path.
 4. **`rclone lsjson --stat --hash` exposes `md5`:**
 
    ```sh
-   docker run --rm -v "$PWD/rclone-verify.conf:/tmp/rclone.conf:ro" \
+   docker run --rm \
+     -v "$HOME/.config/videolegacy/rclone-verify.conf:/tmp/rclone.conf:ro" \
      --entrypoint rclone videolegacy-server:local --config /tmp/rclone.conf \
      lsjson --stat --hash "gdrive:Family Stories/Verify Person/2026/2026-12-14 1200 — video.mp4"
-   md5sum sample.mp4
+   md5sum "$HOME/.config/videolegacy/sample.mp4"
    ```
 
    Expected evidence: JSON includes `"Hashes":{"md5":"<hex>"}` matching
-   `md5sum sample.mp4` (and `"Size"` matching). **If md5 is absent**, the
-   app's verify step fails honestly (retry queue holds the take) — stop
-   and report that outcome with the JSON; do not assume.
+   `md5sum "$HOME/.config/videolegacy/sample.mp4"` (and `"Size"`
+   matching). **If md5 is absent**, the app's verify step fails honestly
+   (retry queue holds the take) — stop and report that outcome with the
+   JSON; do not assume.
 
 5. **`rclone link` returns a public URL:**
 
    ```sh
-   docker run --rm -v "$PWD/rclone-verify.conf:/tmp/rclone.conf:ro" \
+   docker run --rm \
+     -v "$HOME/.config/videolegacy/rclone-verify.conf:/tmp/rclone.conf:ro" \
      --entrypoint rclone videolegacy-server:local --config /tmp/rclone.conf \
      link "gdrive:Family Stories/Verify Person/2026/2026-12-14 1200 — video.mp4"
    ```
@@ -319,9 +356,15 @@ with the pinned flags lands the exact §6.5 path.
 > managed tunnels** with a tunnel token (`TUNNEL_TOKEN`); dashboard routes
 > are authoritative for them. This repo also mounts `deploy/cloudflared.yml`
 > as the local ingress contract and validates it, and `deploy/verify.sh`
-> asserts its only target is `http://server:8080` (never 8081). Whatever
-> tunnel mode you use, the single rule must be **public hostname →
-> `http://server:8080`**, catch-all 404 — never the admin port.
+> asserts its only target is `http://server:8080` (never 8081). For a
+> token tunnel that local file is **validated-only — it cannot block a
+> route added in the Cloudflare dashboard**. The enforcement checks are
+> the dashboard route list (exactly one public hostname →
+> `http://server:8080`, no 8081 route), public `/api/health` returning
+> `{"ok":true}`, and the admin listener reachable ONLY at the host's
+> tailnet/loopback bind. Whatever tunnel mode you use, the single rule
+> must be **public hostname → `http://server:8080`**, catch-all 404 —
+> never the admin port.
 
 1. Cloudflare dashboard → **Networking → Tunnels → Create Tunnel**, name
    `videolegacy` (or use `cf tunnels create --name videolegacy`). Copy the
@@ -359,11 +402,14 @@ with the pinned flags lands the exact §6.5 path.
    Expected evidence: both services up/healthy; cloudflared logs show
    registered connections to Cloudflare (no repeating register errors);
    `dig` shows Cloudflare proxy addresses; public `/api/health` returns
-   exactly `{"ok":true}`. Admin is **not** on the public hostname:
-   `curl -sS -o /dev/null -w '%{http_code}\n' https://<hostname>:8081/`
-   fails to connect (or is refused at the edge) and
-   `curl -sS -o /dev/null -w '%{http_code}\n' https://<hostname>/` → 404
-   (public server has no `/` route; admin lives only on port 8081).
+   exactly `{"ok":true}`; the Cloudflare dashboard **Routes** list for the
+   tunnel shows exactly one published application route — your hostname →
+   `http://server:8080` — and **no route to 8081**. (A tunnel does not
+   proxy port 8081, and the public server's 404 for `/` is
+   indistinguishable from the admin's own empty-token 404, so neither is
+   used as isolation evidence. For a token tunnel the dashboard route
+   list is the route enforcement; admin isolation is proven in Step 9 by
+   tailnet-only reachability of the admin bind.)
 
 ---
 
@@ -520,15 +566,35 @@ is a Drive permission removal (or `rclone link --unlink`).
    account; Josh holds credentials until she is old enough), create the
    real OAuth client per Step 1 (or reuse the published client from Step
    1 — there is no client switch later without rotating; `drive` scope
-   keeps files reachable) and run the rclone config on your laptop with
-   that account, remote name `gdrive`, scope `drive`, `root_folder_id`
-   left empty for the exact `Family Stories/...` layout (or the
-   intentional wrapper folder per Step 1's root-folder pin note).
-2. Write the config into the `db` volume (never commit it):
+   keeps files reachable). Create the production config **outside the
+   repo** with the explicit `--config` flag (same out-of-repo pattern as
+   Step 2's `rclone-verify.conf`), on your laptop with that account:
+   remote name `gdrive`, scope `drive`, `root_folder_id` left empty for
+   the exact `Family Stories/...` layout (or the intentional wrapper
+   folder per Step 1's root-folder pin note):
+
+   ```sh
+   mkdir -p "$HOME/.config/videolegacy"
+   rclone config --config "$HOME/.config/videolegacy/rclone.conf"
+   #   n) new remote → name: gdrive
+   #   storage: drive
+   #   client_id / client_secret: the published client from Step 1
+   #   scope: drive (option 1)
+   #   root_folder_id: leave empty (exact §6.5 layout), or the intentional wrapper ID
+   #   auto config: y (browser on the laptop; sign in to the archive account)
+   #   shared drive: n
+   ```
+
+   The resulting file lives at `$HOME/.config/videolegacy/rclone.conf`
+   (outside the repo; `.gitignore`/`.dockerignore` also ignore
+   `rclone.conf` anywhere as a belt-and-suspenders guard). Do not copy it
+   into the repository or `deploy/`.
+2. Write the config into the `db` volume from that out-of-repo path
+   (never commit it):
 
    ```sh
    docker compose -f deploy/docker-compose.yml run --rm -T --entrypoint sh server \
-     -c 'umask 077; cat > /db/rclone.conf' < ./rclone.conf
+     -c 'umask 077; cat > /db/rclone.conf' < "$HOME/.config/videolegacy/rclone.conf"
    docker compose -f deploy/docker-compose.yml run --rm --entrypoint rclone server \
      --config /db/rclone.conf listremotes
    docker compose -f deploy/docker-compose.yml run --rm --entrypoint rclone server \
@@ -551,22 +617,35 @@ is a Drive permission removal (or `rclone link --unlink`).
 
 Work through every line; each has an evidence check.
 
+- [ ] Docker Compose is **v2.24 or newer** (`docker compose version`) —
+      required by the optional long-syntax `env_file` in
+      `deploy/docker-compose.yml`.
 - [ ] `bash deploy/verify.sh` → `verify: PASS`.
 - [ ] `deploy/.env` has `BASE_URL`, `ADMIN_TOKEN` (generated), `ADMIN_BIND_IP=$(tailscale ip -4)`,
       `RCLONE_REMOTE=gdrive`, all `SMTP_*`, `TELEGRAM_TOKEN`/`TELEGRAM_CHAT_ID`,
-      `TUNNEL_TOKEN`; `git status` shows no `.env`/rclone config tracked.
+      `TUNNEL_TOKEN`; `git status` is clean (no `.env`, rclone configs, or
+      `.tgz` in the repo — credentials/backups live in
+      `$HOME/.config/videolegacy/` and `$HOME/backups/` by construction,
+      with the ignore belt in `.gitignore`/`.dockerignore`).
 - [ ] `docker compose -f deploy/docker-compose.yml up -d --build`; `docker compose -f deploy/docker-compose.yml ps`
       shows server **healthy** and cloudflared running; `docker compose -f deploy/docker-compose.yml logs --tail=80 server`
       has no rclone-missing / boot errors.
 - [ ] `deploy/cloudflared.yml` hostname edited to the real hostname; ingress
       validated; Cloudflare dashboard has **only** the public hostname →
       `http://server:8080` route; `curl https://<hostname>/api/health` → `{"ok":true}`.
-- [ ] Tailnet-only admin: from a tailnet device with header-capable client:
-      `curl -fsS -H "x-admin-token: $ADMIN_TOKEN" http://$(tailscale ip -4):8081/api/people`
-      → JSON `{"people":[...]}` (200); from off-tailnet (phone on
-      cellular): `curl -m 5 http://<tailscale-ip>:8081/` times out;
-      public hostname has no admin route (`https://<hostname>:8081/`
-      refused; `https://<hostname>/` → 404).
+- [ ] Tailnet-only admin + tunnel isolation enforcement:
+      - from a tailnet device with header-capable client:
+        `curl -fsS -H "x-admin-token: $ADMIN_TOKEN" http://$(tailscale ip -4):8081/api/people`
+        → JSON `{"people":[...]}` (200);
+      - from off-tailnet (phone on cellular): `curl -m 5 http://<tailscale-ip>:8081/`
+        fails/times out (the admin listener is published only on the
+        host's tailnet bind);
+      - Cloudflare dashboard **Routes** list for the tunnel: exactly one
+        route — public hostname → `http://server:8080` — and no route to
+        8081 (the dashboard route list is the enforcement for a
+        token/remotely-managed tunnel; `deploy/cloudflared.yml` is
+        validated-only and cannot block a dashboard-added route);
+      - public `curl -fsS https://<hostname>/api/health` → `{"ok":true}`.
 - [ ] Add the first real person from admin (page or
       `POST http://$(tailscale ip -4):8081/api/people` with
       `x-admin-token` + JSON `{"name":"Mom","email":"..."}`); copy the
@@ -605,9 +684,10 @@ Work through every line; each has an evidence check.
       `https://<hostname>/api/health` returns `{"ok":true}` within a few
       minutes without manual action.
 - [ ] Secrets stored in password manager: `ADMIN_TOKEN`, `SMTP_PASS`,
-      `TELEGRAM_TOKEN`, `TUNNEL_TOKEN`, `rclone.conf` (contains OAuth
-      refresh token + client secret). Record where the next operator
-      finds them; never in git.
+      `TELEGRAM_TOKEN`, `TUNNEL_TOKEN`, and rclone configs (OAuth refresh
+      token + client secret) at `$HOME/.config/videolegacy/rclone.conf`
+      (production) / `rclone-verify.conf` (throwaway). Record where the
+      next operator finds them; never in git.
 - [ ] Annual sign-in reminder acknowledgment completed (Step 11).
 
 ---
@@ -617,28 +697,39 @@ Work through every line; each has an evidence check.
 The stack has no home-laptop coupling beyond the two named volumes and
 `deploy/.env`. An afternoon by design.
 
-1. On the VPS (with Docker + compose plugin + Tailscale installed), copy
-   the repo (or the `deploy/` + `server/` files) and `deploy/.env`.
+1. On the VPS (with Docker + compose **v2.24+** + Tailscale installed),
+   copy the repo (or the `deploy/` + `server/` files) and `deploy/.env`,
+   and copy the backup archives from the laptop's `$HOME/backups/` (they
+   are kept outside the repo; `.gitignore`/`.dockerignore` also ignore
+   `*.tgz` anywhere).
 2. Export the two volumes from the laptop (stop the stack first for a
-   consistent SQLite snapshot: `docker compose -f deploy/docker-compose.yml stop`):
+   consistent SQLite snapshot: `docker compose -f deploy/docker-compose.yml stop`).
+   Tar work reuses the already-pinned `node:26-slim` base image (no extra
+   floating tool image); the backups land in `$HOME/backups/`, outside
+   the repo:
 
    ```sh
-   docker run --rm -v videolegacy_data:/data -v "$PWD":/backup busybox \
+   mkdir -p "$HOME/backups"
+   docker run --rm -v videolegacy_data:/data -v "$HOME/backups":/backup node:26-slim \
      tar czf /backup/videolegacy-data.tgz -C /data .
-   docker run --rm -v videolegacy_db:/db -v "$PWD":/backup busybox \
+   docker run --rm -v videolegacy_db:/db -v "$HOME/backups":/backup node:26-slim \
      tar czf /backup/videolegacy-db.tgz -C /db .
    ```
 
    `videolegacy_db` includes SQLite + `rclone.conf`; `videolegacy_data`
    carries staging + the local mirror (the second archive location).
-3. Restore on the VPS:
+   Both files contain secrets/data — keep them outside the repo and
+   delete them from `$HOME/backups/` once the VPS restore is verified.
+3. Restore on the VPS from its `$HOME/backups/` (copy the two `.tgz` files
+   there first), again using the pinned `node:26-slim` image for tar:
 
    ```sh
+   mkdir -p "$HOME/backups"
    docker volume create videolegacy_data
    docker volume create videolegacy_db
-   docker run --rm -v videolegacy_data:/data -v "$PWD":/backup busybox \
+   docker run --rm -v videolegacy_data:/data -v "$HOME/backups":/backup node:26-slim \
      tar xzf /backup/videolegacy-data.tgz -C /data
-   docker run --rm -v videolegacy_db:/db -v "$PWD":/backup busybox \
+   docker run --rm -v videolegacy_db:/db -v "$HOME/backups":/backup node:26-slim \
      tar xzf /backup/videolegacy-db.tgz -C /db
    ```
 
@@ -686,8 +777,9 @@ honor; the app makes it impossible to forget.
    later (the 15-day slack lands it in a Monday digest).
 3. Annual hygiene: keep **Inactive Account Manager** configured on the
    archive account (Step 8), keep the OAuth client **In production**, and
-   if rclone auth ever fails, re-auth with `rclone config reconnect
-   gdrive:` (one command; the digest/email alerts surface the failure).
+   if rclone auth ever fails, re-auth with
+   `rclone config reconnect --config "$HOME/.config/videolegacy/rclone.conf" gdrive:`
+   (one command; the digest/email alerts surface the failure).
 
 **Other ongoing ops:**
 

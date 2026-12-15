@@ -22,5 +22,8 @@
     "@types/node": "^26.6.12",
     "playwright": "^1.66.0",
     "typescript": "^7.0.2"
+  },
+  "allowScripts": {
+    "better-sqlite3@13.2.0": true
   }
 }

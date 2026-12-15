@@ -66,6 +66,7 @@ RCLONE_REMOTE=verify
 RCLONE_CONFIG=/db/verify-rclone.conf
 RCLONE_CONFIG_VERIFY_TYPE=alias
 RCLONE_CONFIG_VERIFY_REMOTE=/data/verify-drive
+TUNNEL_TOKEN=verify-throwaway-tunnel-token
 EOF
 export VIDEOLEGACY_ENV_FILE="$ENV_FILE"
 
@@ -87,24 +88,53 @@ const compose = JSON.parse(fs.readFileSync(composePath, "utf8"));
 
 const errors = [];
 const lines = ingress.split(/\r?\n/);
-const stripComments = (s) => s.replace(/#.*$/, "").trim();
-const active = lines.map(stripComments).filter((l) => l !== "");
-const services = [];
-let sawCatchAll = false;
-let sawHost = false;
-for (const line of active) {
-  const m = /^(?:-\s+)?service:\s*(\S+)\s*$/.exec(line);
-  if (m) services.push(m[1]);
-  if (/^(?:-\s+)?hostname:\s*\S+/.test(line)) sawHost = true;
-  if (m && m[1] === "http_status:404") sawCatchAll = true;
-}
-if (!sawHost) errors.push("cloudflared.yml has no hostname rule");
-if (!sawCatchAll) errors.push("cloudflared.yml has no catch-all http_status:404 rule");
-if (services.length === 0) errors.push("cloudflared.yml has no ingress service rules");
-for (const svc of services) {
-  if (svc !== "http://server:8080" && svc !== "http_status:404") {
-    errors.push(`cloudflared.yml routes a non-public target: ${svc}`);
+const active = lines
+  .map((l) => l.replace(/#.*$/, "").replace(/\s+$/, ""))
+  .filter((l) => l.trim() !== "");
+const stripQuotes = (v) => v.replace(/^["']|["']$/g, "").trim();
+
+// Parse ingress as rule objects so hostname/service PAIRING is asserted,
+// not merely that individual keys exist somewhere in the file.
+const rules = [];
+let inIngress = false;
+for (const raw of active) {
+  const text = raw.trim();
+  if (/^ingress:\s*$/.test(text)) {
+    inIngress = true;
+    continue;
   }
+  if (!inIngress) continue;
+  if (/^\S/.test(raw)) {
+    inIngress = false;
+    continue;
+  }
+  if (/^\s*-\s+/.test(raw)) {
+    rules.push({});
+    const item = raw.replace(/^\s*-\s+/, "");
+    const m = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(item);
+    if (m) rules[rules.length - 1][m[1]] = stripQuotes(m[2]);
+    continue;
+  }
+  const m = /^\s+([A-Za-z0-9_-]+):\s*(.*)$/.exec(raw);
+  if (m && rules.length > 0) rules[rules.length - 1][m[1]] = stripQuotes(m[2]);
+}
+if (rules.length === 0) errors.push("cloudflared.yml has no ingress rules");
+if (rules.length < 2) errors.push("cloudflared.yml needs a hostname rule before the catch-all");
+for (let i = 0; i < rules.length - 1; i++) {
+  const r = rules[i];
+  if (!r.hostname) errors.push(`cloudflared.yml ingress rule #${i} has no hostname`);
+  if (r.service !== "http://server:8080") {
+    errors.push(
+      `cloudflared.yml ingress rule #${i} is not paired with http://server:8080 (hostname=${r.hostname ?? "<none>"} service=${r.service ?? "<none>"})`,
+    );
+  }
+}
+const lastRule = rules[rules.length - 1];
+if (!lastRule || "hostname" in lastRule) {
+  errors.push("cloudflared.yml final rule must be a hostname-less catch-all");
+}
+if (!lastRule || lastRule.service !== "http_status:404") {
+  errors.push("cloudflared.yml final rule must be the http_status:404 catch-all");
 }
 if (active.some((l) => /8081|ADMIN_PORT|admin:8081/.test(l))) {
   errors.push("cloudflared.yml active ingress references the admin port (8081)");
@@ -120,8 +150,21 @@ if (!cf) {
     errors.push("cloudflared command does not use the mounted config file: " + cmd);
   }
   const mounts = (cf.volumes || []).map((v) => (typeof v === "string" ? v : `${v.source}:${v.target}`));
-  if (!mounts.some((v) => v.includes("cloudflared.yml") && v.includes("/etc/cloudflared/config.yml"))) {
-    errors.push("cloudflared service does not mount deploy/cloudflared.yml at /etc/cloudflared/config.yml");
+  if (mounts.length !== 1 || !mounts.some((v) => v.includes("cloudflared.yml") && v.includes("/etc/cloudflared/config.yml"))) {
+    errors.push("cloudflared service must mount ONLY deploy/cloudflared.yml at /etc/cloudflared/config.yml");
+  }
+  const cfEnvKeys = Object.keys(cf.environment || {}).sort();
+  if (cfEnvKeys.length !== 1 || cfEnvKeys[0] !== "TUNNEL_TOKEN") {
+    errors.push("cloudflared service env must contain ONLY TUNNEL_TOKEN, got: " + JSON.stringify(cfEnvKeys));
+  }
+  const cfEnvFile = cf.env_file;
+  const cfEnvFileEmpty =
+    cfEnvFile === undefined ||
+    cfEnvFile === null ||
+    (Array.isArray(cfEnvFile) && cfEnvFile.length === 0) ||
+    (typeof cfEnvFile === "object" && !Array.isArray(cfEnvFile) && Object.keys(cfEnvFile).length === 0);
+  if (!cfEnvFileEmpty) {
+    errors.push("cloudflared service must not consume the shared env_file (server secrets)");
   }
 }
 const server = compose.services?.server;
@@ -136,13 +179,20 @@ if (!server) {
   const vols = (server.volumes || []).map((v) => (typeof v === "string" ? v : `${v.source}:${v.target}`));
   if (!vols.some((v) => v.includes("data") && v.includes("/data"))) errors.push("server missing data volume at /data");
   if (!vols.some((v) => v.includes("db") && v.includes("/db"))) errors.push("server missing db volume at /db");
-  if (/8081/.test(JSON.stringify(server.ports || []))) {
-    // Admin port may be published only on the loopback/tailnet bind; the
-    // tunnel ingress must not route it. This script runs with loopback.
-    const published = (server.ports || []).find((p) => String(p.target) === "8081" || String(p.published) === "8081");
-    if (!published || !["127.0.0.1", "::1"].includes(String(published.host_ip))) {
-      errors.push("admin port is not bound to loopback in the throwaway compose config: " + JSON.stringify(published));
-    }
+  // Unconditional admin-binding assertion: removing the publication must
+  // fail, and the throwaway config (ADMIN_BIND_IP=127.0.0.1) must bind
+  // admin to loopback only.
+  const adminPort = (server.ports || []).find((p) => String(p.target) === "8081");
+  if (!adminPort) {
+    errors.push("server does not publish the admin port 8081 (admin binding missing)");
+  } else if (!["127.0.0.1", "::1"].includes(String(adminPort.host_ip))) {
+    errors.push(
+      "admin port is not bound to loopback in the throwaway compose config: " + JSON.stringify(adminPort),
+    );
+  }
+  const serverEnv = server.environment || {};
+  if (serverEnv.TUNNEL_TOKEN !== "") {
+    errors.push("server TUNNEL_TOKEN must be blanked in compose environment, got: " + JSON.stringify(serverEnv.TUNNEL_TOKEN));
   }
 }
 if (errors.length) {
@@ -157,6 +207,8 @@ if ! docker build -t videolegacy-server:local -f server/Dockerfile . > "$TMP/bui
   cat "$TMP/build.log" >&2 || true
   fail "docker build of server/Dockerfile failed"
 fi
+# Echo the full build log on success too: build warnings must surface.
+cat "$TMP/build.log"
 
 # --- 3. compose up: server only (throwaway env, no tunnel service) ---------
 echo "verify: compose up (server only, throwaway env, no tunnel)"
@@ -185,6 +237,13 @@ if ! docker run --rm --network "$NETWORK" --entrypoint curl videolegacy-server:l
   fail "http://server:8080/api/health (cloudflared ingress target) did not answer from the compose network"
 fi
 echo "verify: /api/health -> $health"
+
+# The throwaway env file carries a TUNNEL_TOKEN marker; the server
+# container must NOT receive it (compose blanks it; only cloudflared gets
+# the tunnel secret).
+if ! "${COMPOSE[@]}" exec -T server sh -c 'test -z "${TUNNEL_TOKEN:-}"'; then
+  fail "TUNNEL_TOKEN leaked into the server container (must be empty there)"
+fi
 
 # --- runtime tools in the image -------------------------------------------
 "${COMPOSE[@]}" exec -T server ffmpeg -version >/dev/null 2>&1 || fail "ffmpeg missing in image"

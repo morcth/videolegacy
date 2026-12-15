@@ -12,4 +12,11 @@ e2e/
 scripts/
 .env
 deploy/.env
-deploy/rclone.conf
+# Belt-and-suspenders: credential files and backup tarballs never ship in
+# the image build context — root-level and anywhere.
+rclone.conf
+**/rclone.conf
+rclone-verify.conf
+**/rclone-verify.conf
+*.tgz
+**/*.tgz

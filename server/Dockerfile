@@ -17,6 +17,7 @@
 # recorder.js, upload-queue.js) so the module-relative static lookup works
 # unchanged in production.
 FROM node:26-slim AS build
+ARG DEBIAN_FRONTEND=noninteractive
 WORKDIR /app
 
 # Native deps (better-sqlite3) may compile from source if no prebuild
@@ -26,13 +27,14 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 COPY package.json package-lock.json ./
-RUN npm ci
+RUN npm ci --no-audit --no-fund --no-update-notifier
 
 COPY tsconfig.json ./
 COPY server ./server
-RUN npm run build && npm prune --omit=dev
+RUN npm run build && npm prune --omit=dev --no-audit --no-fund --no-update-notifier
 
 FROM node:26-slim AS runtime
+ARG DEBIAN_FRONTEND=noninteractive
 WORKDIR /app
 
 # ffmpeg + rclone come from the distro (task pin); ca-certificates is for

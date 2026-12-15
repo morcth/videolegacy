@@ -6,4 +6,11 @@ test-results/
 playwright-report/
 .env
 deploy/.env
-deploy/rclone.conf
+# Credentials / backup archives never belong in the repo — root-level and
+# anywhere (belt-and-suspenders for manual deviations from the runbook).
+rclone.conf
+**/rclone.conf
+rclone-verify.conf
+**/rclone-verify.conf
+*.tgz
+**/*.tgz

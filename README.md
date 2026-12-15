@@ -4,6 +4,10 @@ Per-person video/voice capture funnel into a Google Drive archive with a
 local mirror, arrival email, weekly digest, Telegram delete-request pings,
 and a tailnet-only admin page.
 
+Requires Docker Engine + **Docker Compose ≥ 2.24** (optional long-syntax
+`env_file` in `deploy/docker-compose.yml`) and Node 26 for local
+verification/dev.
+
 ```sh
 # 1. Verify the deploy stack (compose config, build, health, /r/ page, ingress)
 bash deploy/verify.sh
