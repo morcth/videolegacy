@@ -590,9 +590,10 @@ export function createPipeline(deps: PipelineDeps): Pipeline {
     } catch (err) {
       // A share failure during a normalize retry is a FAILED ATTEMPT of
       // the retry, not the primary pipeline's terminal failed-share: record
-      // a non-blocking event so the take stays a normalize-retry candidate
-      // (next tick re-runs the share step) and the existing
-      // MAX_NORMALIZE_RETRIES cap bounds the attempts.
+      // a non-blocking event so the take stays a normalize-retry candidate.
+      // The next tick re-runs the FULL attempt (ffmpeg normalize, upload/
+      // verify, sidecar, share) — idempotent and bounded by
+      // MAX_NORMALIZE_RETRIES, so share-failure attempts count toward the cap.
       db.recordEvent(takeId, "normalize-retry-share-failed", errText(err));
       return;
     }

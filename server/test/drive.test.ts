@@ -792,6 +792,118 @@ test("reconcile uses the latest normalize disposition: retry-success expects arc
   }
 });
 
+test("reconcile expects archive when any normalize-retry-share-failed marker exists (incl. exhausted), not for normalize-failure-only retries", async () => {
+  const remote = makeLocalRemote();
+  const dataDir = mkdtempSync(join(tmpdir(), "videolegacy-reconcile-sharefail-"));
+  const db = openDb(join(dataDir, "test.db"), "http://localhost:9999");
+  try {
+    const person = db.createPerson("Mom");
+    const takesDir = join(dataDir, "takes");
+    mkdirSync(takesDir, { recursive: true });
+    const mirrorRoot = mirrorRootFor(dataDir);
+
+    const seed = async (
+      id: string,
+      startedAt: string,
+      events: string[],
+      opts: { deleteMirrorArchive?: boolean } = {},
+    ): Promise<{ archiveRel: string }> => {
+      db.insertTake({
+        id,
+        personId: person.id,
+        kind: "video",
+        status: "saved",
+        startedAt,
+        lastSeenAt: startedAt,
+        watchUrl: "https://drive.example/watch",
+      });
+      const original = join(takesDir, id);
+      copyFileSync(WEBM_FIXTURE, original);
+      for (const kind of events) db.recordEvent(id, kind);
+      const take = db.getTake(id);
+      assert.ok(take !== undefined);
+      const p = await probe(original);
+      const originalRel = remotePathFor(person, take, "original", p);
+      const archiveRel = remotePathFor(person, take, "archive", p);
+      const sidecarRel = remotePathFor(person, take, "sidecar", p);
+      const writeBoth = (rel: string, bytes: string): void => {
+        for (const root of [mirrorRoot, remote.remoteRoot]) {
+          const full = join(root, rel);
+          mkdirSync(dirname(full), { recursive: true });
+          writeFileSync(full, bytes);
+        }
+      };
+      writeBoth(originalRel, "original bytes");
+      writeBoth(sidecarRel, "{\"takeId\":\"" + id + "\"}\n");
+      writeBoth(archiveRel, "archive bytes");
+      if (opts.deleteMirrorArchive === true) {
+        rmSync(join(mirrorRoot, archiveRel));
+      }
+      return { archiveRel };
+    };
+
+    // (b) failed-normalize → 5× share failure → exhausted: the last attempt
+    // uploaded+verified the archive, so reconcile must expect it and flag a
+    // deleted mirror copy.
+    const exhaustedId = "takeid0000000031";
+    const { archiveRel: exhaustedArchiveRel } = await seed(
+      exhaustedId,
+      "2026-12-13T14:42:00.000Z",
+      [
+        "failed-normalize",
+        "normalize-retry-share-failed",
+        "normalize-retry-share-failed",
+        "normalize-retry-share-failed",
+        "normalize-retry-share-failed",
+        "normalize-retry-share-failed",
+        "normalize-retries-exhausted",
+      ],
+      { deleteMirrorArchive: true },
+    );
+    // (d) retries that fail at NORMALIZE with no share markers: archive not expected.
+    const normalizeFailId = "takeid0000000032";
+    const { archiveRel: normalizeFailArchiveRel } = await seed(
+      normalizeFailId,
+      "2026-12-13T14:43:00.000Z",
+      [
+        "failed-normalize",
+        "normalize-retry",
+        "failed-normalize",
+        "normalize-retry",
+        "failed-normalize",
+      ],
+    );
+    // Hide the failed attempter's archive from the expected check by removing
+    // mirror only (remote remains) so an incorrect expectation surfaces.
+    rmSync(join(mirrorRoot, normalizeFailArchiveRel));
+
+    const result = await withRcloneConfigAsync(remote.config, () =>
+      reconcileMirror({ db, dataDir, mirrorRoot, remoteRoot: "test:" }),
+    );
+    assert.deepEqual(result.missingLocal, [exhaustedArchiveRel]);
+    assert.deepEqual(result.missingRemote, []);
+    assert.deepEqual(result.drift, []);
+    assert.ok(
+      !result.missingLocal.concat(result.missingRemote, result.drift).includes(normalizeFailArchiveRel),
+      "normalize-failure-only retry markers must not make the archive expected",
+    );
+    const exhaustedEvents = db.eventsForTake(exhaustedId).map((e) => e.kind);
+    assert.ok(
+      exhaustedEvents.includes("mirror-missing-local"),
+      `exhausted-by-share-failures take must be reconciled: ${JSON.stringify(exhaustedEvents)}`,
+    );
+    const normalizeFailEvents = db.eventsForTake(normalizeFailId).map((e) => e.kind);
+    assert.ok(
+      !normalizeFailEvents.some((k) => k.startsWith("mirror-")),
+      `normalize-failure-only retries must not expect the archive: ${JSON.stringify(normalizeFailEvents)}`,
+    );
+  } finally {
+    db.close();
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(remote.dir, { recursive: true, force: true });
+  }
+});
+
 test("reconcile records mirror-check-failed for a local read error and continues the walk", async () => {
   const remote = makeLocalRemote();
   const dataDir = mkdtempSync(join(tmpdir(), "videolegacy-reconcile-localerr-"));

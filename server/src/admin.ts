@@ -242,7 +242,7 @@ export function createAdminServer(deps: AdminDeps): Server {
       try {
         result = await notify.sendDigest({ force });
       } catch (err) {
-        console.error(
+        log(
           `admin digest resend failed: ${err instanceof Error ? err.message : String(err)}`,
         );
         jsonReply(res, 500, { error: "the digest could not be sent right now" });

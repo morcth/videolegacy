@@ -544,6 +544,27 @@ test("admin error logger redacts ?token= (belt for the header-auth admin server)
   );
 });
 
+test("admin digest-resend failure logs through the injected log sink", async () => {
+  const logs: string[] = [];
+  await withFixture(
+    async (f) => {
+      f.notify.sendDigest = async () => {
+        throw new Error("smtp down");
+      };
+      const res = await call(`${f.adminUrl}/api/digest/resend`, {
+        method: "POST",
+        token: ADMIN_TOKEN,
+      });
+      assert.equal(res.status, 500);
+      assert.ok(
+        logs.some((line) => line.includes("admin digest resend failed: smtp down")),
+        `expected injected log to receive the failure line, got: ${JSON.stringify(logs)}`,
+      );
+    },
+    { log: (line) => logs.push(line) },
+  );
+});
+
 test("admin page: correct token serves string-built HTML (no framework, no credential in the page)", async () => {
   await withFixture(async (f) => {
     const res = await call(`${f.adminUrl}/`, { token: ADMIN_TOKEN });

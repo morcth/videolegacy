@@ -296,7 +296,9 @@ function requestToken(url: URL): string | undefined {
  * Map growth is therefore bounded by (real takes × recent IPs) + (recent
  * IPs): only existing rows and resolvable tokens can mint keys, and the
  * sweep removes zero-activity keys after the window. A max-entries belt
- * in RateLimiter additionally evicts expired-oldest keys at 10k buckets.
+ * in RateLimiter additionally sweeps expired keys first, then evicts the
+ * oldest-INSERTION key (even if it is still live) when still at the 10k
+ * bucket cap.
  */
 function rateKey(
   db: Db,

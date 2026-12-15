@@ -618,13 +618,21 @@ export async function reconcileMirror(opts: ReconcileOptions): Promise<Reconcile
     const kind = take.kind === "voice" ? "voice" : "video";
     const collision = opts.db.driveCollisionIndex(take);
     const events = opts.db.eventsForTake(take.id);
-    // Latest normalize disposition, not "ever failed": a later
-    // normalize-retry-succeeded restores the archive path to the expected
-    // set; only a take whose latest disposition is a failure/stuck (or
-    // exhausted retries) lacks the archive.
+    // Latest normalize disposition, not "ever failed": a healthy take
+    // ("none"/never failed normalize or "succeeded") expects the archive.
+    // Any `normalize-retry-share-failed` marker also proves a retry attempt
+    // completed upload+verify before the share step, so the derived archive
+    // is expected even when the disposition is failed/exhausted (including
+    // exhausted-by-share-failures). A failure/exhausted disposition with NO
+    // share-failure markers (first-pipeline failure, or retries that only
+    // failed at normalize) keeps the archive omitted as before.
     const normalizeDisposition = latestNormalizeDisposition(events).disposition;
+    const uploadedArchiveMarker = events.some(
+      (e) => e.kind === "normalize-retry-share-failed",
+    );
     const normalizeFailed =
-      normalizeDisposition === "failed" || normalizeDisposition === "exhausted";
+      (normalizeDisposition === "failed" || normalizeDisposition === "exhausted") &&
+      !uploadedArchiveMarker;
     const reencoded = !isRemuxShaped(kind, p);
 
     const expected = new Map<string, string>(); // relative path -> what it is

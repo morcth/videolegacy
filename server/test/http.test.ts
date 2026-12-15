@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
-import type { Server } from "node:http";
+import { request as httpRequest, type Server } from "node:http";
 import Database from "better-sqlite3";
 import { loadConfig } from "../src/config.js";
 import type { Config } from "../src/config.js";
@@ -582,6 +582,43 @@ test("error logger redacts /r/<token> path tokens as well as ?token=", async () 
       const joined = logs.join("\n");
       assert.ok(joined.includes("/r/[redacted]?x=1"), `expected redacted path, got: ${joined}`);
       assert.ok(!joined.includes(f.token), "raw path token must not appear in logs");
+    },
+    { log: (line) => logs.push(line) },
+  );
+});
+
+test("error logger redacts absolute-form /r/<token> request targets", async () => {
+  const logs: string[] = [];
+  await withServer(
+    async (f) => {
+      const victim = f.db as unknown as { lookupToken: () => never };
+      victim.lookupToken = () => {
+        throw new Error("boom");
+      };
+      const absoluteTarget = `http://example.test/r/${f.token}?x=1`;
+      const status = await new Promise<number>((resolveStatus, reject) => {
+        const req = httpRequest(
+          {
+            hostname: "127.0.0.1",
+            port: Number(new URL(f.publicUrl).port),
+            path: absoluteTarget,
+            method: "GET",
+          },
+          (res) => {
+            res.resume();
+            res.on("end", () => resolveStatus(res.statusCode ?? 0));
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+      assert.equal(status, 500);
+      const joined = logs.join("\n");
+      assert.ok(
+        joined.includes("http://example.test/r/[redacted]?x=1"),
+        `expected absolute-form redaction, got: ${joined}`,
+      );
+      assert.ok(!joined.includes(f.token), "raw token must not appear in logs");
     },
     { log: (line) => logs.push(line) },
   );
