@@ -71,6 +71,7 @@ interface StartOpts {
   issueLinkKey?: string;
   notify?: FakeNotify;
   cfg?: Partial<Config>;
+  log?: (line: string) => void;
 }
 
 /** Every test gets its own db, ports, limiter state and Telegram/digest recorder. */
@@ -115,6 +116,7 @@ async function withFixture(
     cfg,
     dataDir: dir,
     notify,
+    ...(opts.log === undefined ? {} : { log: opts.log }),
   } as unknown as Parameters<typeof createHttpServer>[0]);
   try {
     const publicPort = await listenOnEphemeral(servers.publicServer);
@@ -520,6 +522,25 @@ test("admin auth: missing or wrong token → 404 (not 401) on every path, identi
       assert.equal(page.status, 404);
     },
     { adminToken: "" },
+  );
+});
+
+test("admin error logger redacts ?token= (belt for the header-auth admin server)", async () => {
+  const logs: string[] = [];
+  await withFixture(
+    async (f) => {
+      (f.db as unknown as { listPeople: () => never }).listPeople = () => {
+        throw new Error("boom");
+      };
+      const res = await call(`${f.adminUrl}/api/people?token=raw-admin-secret`, {
+        token: ADMIN_TOKEN,
+      });
+      assert.equal(res.status, 500);
+      const joined = logs.join("\n");
+      assert.ok(joined.includes("token=[redacted]"), `expected redacted admin log, got: ${joined}`);
+      assert.ok(!joined.includes("raw-admin-secret"), "raw token must not appear in admin logs");
+    },
+    { log: (line) => logs.push(line) },
   );
 });
 

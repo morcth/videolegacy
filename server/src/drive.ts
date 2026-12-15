@@ -30,7 +30,7 @@ import {
 } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import type { Config } from "./config.js";
-import type { Db, Person, TakeRow } from "./db.js";
+import { latestNormalizeDisposition, type Db, type Person, type TakeRow } from "./db.js";
 import { isRemuxShaped, probe, type Probe } from "./media.js";
 
 /** The Drive boundary the pipeline consumes (Tasks 9/10). */
@@ -618,9 +618,13 @@ export async function reconcileMirror(opts: ReconcileOptions): Promise<Reconcile
     const kind = take.kind === "voice" ? "voice" : "video";
     const collision = opts.db.driveCollisionIndex(take);
     const events = opts.db.eventsForTake(take.id);
-    const normalizeFailed = events.some(
-      (e) => e.kind === "failed-normalize" || e.kind === "stuck-normalize",
-    );
+    // Latest normalize disposition, not "ever failed": a later
+    // normalize-retry-succeeded restores the archive path to the expected
+    // set; only a take whose latest disposition is a failure/stuck (or
+    // exhausted retries) lacks the archive.
+    const normalizeDisposition = latestNormalizeDisposition(events).disposition;
+    const normalizeFailed =
+      normalizeDisposition === "failed" || normalizeDisposition === "exhausted";
     const reencoded = !isRemuxShaped(kind, p);
 
     const expected = new Map<string, string>(); // relative path -> what it is

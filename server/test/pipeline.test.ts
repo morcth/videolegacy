@@ -1143,6 +1143,104 @@ test("normalize retry cap: after MAX_NORMALIZE_RETRIES records normalize-retries
   });
 });
 
+test("normalize retry share failure stays re-candidates (next tick links and completes, no terminal failed-share)", async () => {
+  await withEnv(async (env) => {
+    const oldIso = new Date(Date.now() - 60 * 60_000).toISOString();
+    const id = env.seedTake({
+      kind: "video",
+      file: MP4_FIXTURE,
+      status: "saved",
+      watchUrl: "https://drive.example/original",
+    });
+    env.db.recordEvent(id, "failed-normalize", "initial failure", oldIso);
+    let shareAttempts = 0;
+    let failShare = true;
+    const drive: Drive = {
+      async copyToDrive() {},
+      async verifyRemote() {
+        return true;
+      },
+      async shareLink() {
+        shareAttempts++;
+        if (failShare) {
+          failShare = false;
+          throw new Error("link hiccup");
+        }
+        return "https://drive.example/archive-link";
+      },
+    };
+    const { notify } = makeFakeNotify();
+    const pipeline = createPipeline({ db: env.db, dataDir: env.dir, drive, notify, log: () => {} });
+    const worker = createPipelineWorker({ pipeline, db: env.db, log: () => {} });
+
+    await worker.tick();
+    assert.equal(env.db.getTake(id)?.status, "saved");
+    assert.equal(env.db.getTake(id)?.watch_url, "https://drive.example/original");
+    assert.equal(shareAttempts, 1);
+    const afterFail = env.db.eventsForTake(id);
+    const kindsAfterFail = afterFail.map((e) => e.kind);
+    assert.ok(kindsAfterFail.includes("normalize-retry-share-failed"), `events: ${JSON.stringify(kindsAfterFail)}`);
+    assert.ok(!kindsAfterFail.includes("failed-share"), "retry share failure must not be terminal");
+    assert.ok(!kindsAfterFail.includes("normalize-retry-succeeded"));
+    const stillCandidate = env.db
+      .listNormalizeRetryCandidates(new Date(Date.now() - 15 * 60_000).toISOString())
+      .map((t) => t.id);
+    assert.ok(stillCandidate.includes(id), "share-failed retry remains a normalize-retry candidate");
+
+    await worker.tick();
+    assert.equal(shareAttempts, 2);
+    assert.equal(env.db.getTake(id)?.watch_url, "https://drive.example/archive-link");
+    const kindsAfterSuccess = env.db.eventsForTake(id).map((e) => e.kind);
+    assert.ok(kindsAfterSuccess.includes("normalize-retry-succeeded"));
+
+    // Success marker stops further retries.
+    await worker.tick();
+    assert.equal(shareAttempts, 2);
+  });
+});
+
+test("normalize retry cap counts repeated share failures and gives up with normalize-retries-exhausted", async () => {
+  await withEnv(async (env) => {
+    const oldIso = new Date(Date.now() - 60 * 60_000).toISOString();
+    const id = env.seedTake({
+      kind: "video",
+      file: MP4_FIXTURE,
+      status: "saved",
+      watchUrl: "https://drive.example/original",
+    });
+    env.db.recordEvent(id, "failed-normalize", "initial failure", oldIso);
+    let shareAttempts = 0;
+    const drive: Drive = {
+      async copyToDrive() {},
+      async verifyRemote() {
+        return true;
+      },
+      async shareLink() {
+        shareAttempts++;
+        throw new Error("share always fails");
+      },
+    };
+    const { notify } = makeFakeNotify();
+    const pipeline = createPipeline({ db: env.db, dataDir: env.dir, drive, notify, log: () => {} });
+    const worker = createPipelineWorker({ pipeline, db: env.db, log: () => {} });
+
+    for (let i = 0; i < MAX_NORMALIZE_RETRIES; i++) await worker.tick();
+    assert.equal(shareAttempts, MAX_NORMALIZE_RETRIES);
+    await worker.tick();
+    const events = env.db.eventsForTake(id);
+    assert.equal(
+      events.filter((e) => e.kind === "normalize-retry-share-failed").length,
+      MAX_NORMALIZE_RETRIES,
+    );
+    assert.equal(events.filter((e) => e.kind === "normalize-retries-exhausted").length, 1);
+    assert.ok(!events.some((e) => e.kind === "failed-share"), "share retry failures are non-terminal");
+    assert.equal(env.db.getTake(id)?.status, "saved");
+    // exhausted event excludes it from further retries
+    await worker.tick();
+    assert.equal(shareAttempts, MAX_NORMALIZE_RETRIES);
+  });
+});
+
 test("sidecar retry: saved failed-sidecar take re-copies the sidecar only (no re-transcode) and clears on repair", async () => {
   await withEnv(async (env) => {
     const oldIso = new Date(Date.now() - 60 * 60_000).toISOString();

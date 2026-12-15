@@ -113,6 +113,23 @@ const MP4_FIXTURE = join(fixtureDir, "video.mp4");
     throw new Error(`drive fixture ffmpeg failed: ${res.stderr || String(res.error)}`);
   }
 }
+const WEBM_FIXTURE = join(fixtureDir, "video.webm");
+{
+  const res = spawnSync(
+    "ffmpeg",
+    [
+      "-y", "-v", "error",
+      "-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=10",
+      "-f", "lavfi", "-i", "sine=440:duration=1",
+      "-c:v", "libvpx", "-c:a", "libopus",
+      WEBM_FIXTURE,
+    ],
+    { encoding: "utf8", env: mediaSpawnEnv() },
+  );
+  if (res.error !== undefined || res.status !== 0) {
+    throw new Error(`drive webm fixture ffmpeg failed: ${res.stderr || String(res.error)}`);
+  }
+}
 after(() => {
   rmSync(fixtureDir, { recursive: true, force: true });
 });
@@ -680,6 +697,93 @@ test("reconcile includes failed-share archived takes and excludes failed-upload 
       db.eventsForTake(uploadId).map((e) => e.kind),
       ["failed-upload"],
       "a failed-upload take must produce NO reconcile events (only its original failure event remains)",
+    );
+  } finally {
+    db.close();
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(remote.dir, { recursive: true, force: true });
+  }
+});
+
+test("reconcile uses the latest normalize disposition: retry-success expects archive; terminal failed-normalize does not", async () => {
+  const remote = makeLocalRemote();
+  const dataDir = mkdtempSync(join(tmpdir(), "videolegacy-reconcile-retry-"));
+  const db = openDb(join(dataDir, "test.db"), "http://localhost:9999");
+  try {
+    const person = db.createPerson("Mom");
+    const takesDir = join(dataDir, "takes");
+    mkdirSync(takesDir, { recursive: true });
+    const mirrorRoot = mirrorRootFor(dataDir);
+
+    const seed = async (
+      id: string,
+      startedAt: string,
+      events: string[],
+    ): Promise<{ archiveRel: string }> => {
+      db.insertTake({
+        id,
+        personId: person.id,
+        kind: "video",
+        status: "saved",
+        startedAt,
+        lastSeenAt: startedAt,
+        watchUrl: "https://drive.example/watch",
+      });
+      const original = join(takesDir, id);
+      copyFileSync(WEBM_FIXTURE, original);
+      for (const kind of events) db.recordEvent(id, kind);
+      const take = db.getTake(id);
+      assert.ok(take !== undefined);
+      const p = await probe(original);
+      const originalRel = remotePathFor(person, take, "original", p);
+      const archiveRel = remotePathFor(person, take, "archive", p);
+      const sidecarRel = remotePathFor(person, take, "sidecar", p);
+      const writeBoth = (rel: string, bytes: string): void => {
+        for (const root of [mirrorRoot, remote.remoteRoot]) {
+          const full = join(root, rel);
+          mkdirSync(dirname(full), { recursive: true });
+          writeFileSync(full, bytes);
+        }
+      };
+      writeBoth(originalRel, "original bytes");
+      writeBoth(sidecarRel, "{\"takeId\":\"" + id + "\"}\n");
+      writeBoth(archiveRel, "archive bytes");
+      return { archiveRel };
+    };
+
+    // Retried successfully: failed-normalize then later normalize-retry-succeeded.
+    const retriedId = "takeid0000000021";
+    const { archiveRel: retriedArchiveRel } = await seed(retriedId, "2026-12-13T14:40:00.000Z", [
+      "failed-normalize",
+      "normalize-retry-succeeded",
+    ]);
+    // Terminally failed normalize (never retried/repaired): archive must NOT be expected.
+    const failedId = "takeid0000000022";
+    const { archiveRel: failedArchiveRel } = await seed(failedId, "2026-12-13T14:41:00.000Z", [
+      "failed-normalize",
+    ]);
+    // Delete the retried take's mirror archive: it must now surface missing-local.
+    rmSync(join(mirrorRoot, retriedArchiveRel));
+
+    const result = await withRcloneConfigAsync(remote.config, () =>
+      reconcileMirror({ db, dataDir, mirrorRoot, remoteRoot: "test:" }),
+    );
+    assert.deepEqual(result.missingLocal, [retriedArchiveRel]);
+    assert.deepEqual(result.missingRemote, []);
+    assert.deepEqual(result.drift, []);
+    assert.ok(
+      !result.missingLocal.concat(result.missingRemote, result.drift).includes(failedArchiveRel),
+      "a terminally failed-normalize take keeps the old behavior (no archive expected)",
+    );
+    const retriedEvents = db.eventsForTake(retriedId).map((e) => e.kind);
+    assert.ok(
+      retriedEvents.includes("mirror-missing-local"),
+      `retried take must be reconciled: ${JSON.stringify(retriedEvents)}`,
+    );
+    const failedEvents = db.eventsForTake(failedId).map((e) => e.kind);
+    assert.ok(
+      !failedEvents.some((k) => k.startsWith("mirror-")),
+      `failed-normalize take archive must not be expected: ${JSON.stringify(failedEvents)}`,
     );
   } finally {
     db.close();

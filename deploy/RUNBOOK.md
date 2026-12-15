@@ -570,7 +570,9 @@ Spec §6.5: viewers can download by default; Google's
 `copyRequiresWriterPermission` field exists in the Drive API but its
 consumer/personal-account availability is ambiguous — the security
 posture **never depends on it**. The watch link is the secret; revocation
-is a Drive permission removal (or `rclone link --unlink`).
+is a Drive permission removal (or the
+`rclone --config "$HOME/.config/videolegacy/rclone.conf" link --unlink ...`
+form in Step 9).
 
 > Honest note: the v1 pipeline creates the public link with `rclone link`
 > and does **not** call Drive `files.update` for this field. This step

@@ -22,6 +22,9 @@ import type { Config } from "./config.js";
 import { DailyByteLimitError, type Db, type TakeRow } from "./db.js";
 import { createAdminServer } from "./admin.js";
 import { createNotify, type Notify } from "./notify.js";
+import { redactTokenQuery } from "./redact.js";
+
+export { redactTokenQuery } from "./redact.js";
 import { realClock, type Clock } from "./timers.js";
 
 /** One row of the person's history: a take whose Drive copy is confirmed. */
@@ -78,6 +81,8 @@ export interface Servers {
    * the finalize-backstop sweep through it (at boot and every 60 s).
    */
   ingest: Ingest;
+  /** The in-memory rate limiter (exposed for diagnostics/tests). */
+  limiter: RateLimiter;
 }
 
 /**
@@ -191,9 +196,15 @@ export function createHttpServer(deps: HttpDeps): Servers {
   });
 
   // Task 12's tailnet-only admin page + JSON API on adminPort.
-  const adminServer = createAdminServer({ db: deps.db, cfg: deps.cfg, notify, clock });
+  const adminServer = createAdminServer({
+    db: deps.db,
+    cfg: deps.cfg,
+    notify,
+    clock,
+    ...(deps.log === undefined ? {} : { log: deps.log }),
+  });
 
-  return { publicServer, adminServer, ingest };
+  return { publicServer, adminServer, ingest, limiter };
 }
 
 async function handlePublicRequest(
@@ -253,15 +264,6 @@ async function handlePublicRequest(
 }
 
 /**
- * Redact token values from a URL for error logging: `?token=...` (or
- * `&token=...`) becomes `token=[redacted]`, so an operator still gets the
- * route and failure but never the bearer credential.
- */
-export function redactTokenQuery(rawUrl: string): string {
-  return rawUrl.replace(/([?&]token=)[^&#]*/gi, "$1[redacted]");
-}
-
-/**
  * The bearer token as presented: API routes carry it in ?token=, page
  * links carry it in the path. Absent for statics and health.
  */
@@ -279,12 +281,22 @@ function requestToken(url: URL): string | undefined {
 /**
  * Rate-limit key. Take-scoped routes (`/api/takes/:id` status plus
  * `/chunk|heartbeat|finish|delete-request`) key on the unguessable take
- * id — `take|<takeId>|<ip>`, token-grade entropy — so one recorder's
- * continuous drain never consumes the shared tokenless bucket for the
- * whole family. A page token that resolves to a person gets its own
- * bucket (`token|<sha256>|<ip>`). The remaining tokenless surface
+ * id — `take|<canonicalTakeId>|<ip>`, token-grade entropy — so one
+ * recorder's continuous drain never consumes the shared tokenless bucket
+ * for the whole family. The id segment is percent-decoded (with a raw
+ * fallback for malformed encodings) and existence-checked in the DB: a
+ * KNOWN take gets its canonical per-take bucket (encoding variants
+ * collapse to one key); an UNKNOWN take falls back to the shared
+ * `ip|<ip>` bucket, so 404/id-spam is IP-limited and never mints limiter
+ * keys. A page token that resolves to a person gets its own bucket
+ * (`token|<sha256>|<ip>`). The remaining tokenless surface
  * (pages/statics, POST /api/takes, /api/recover/*, unknown-token scans)
  * shares `ip|<ip>` — genuinely low rate.
+ *
+ * Map growth is therefore bounded by (real takes × recent IPs) + (recent
+ * IPs): only existing rows and resolvable tokens can mint keys, and the
+ * sweep removes zero-activity keys after the window. A max-entries belt
+ * in RateLimiter additionally evicts expired-oldest keys at 10k buckets.
  */
 function rateKey(
   db: Db,
@@ -294,7 +306,10 @@ function rateKey(
 ): string {
   const takeId = takeIdForRateKey(pathname);
   if (takeId !== null) {
-    return `take|${takeId}|${ip}`;
+    if (db.getTake(takeId) !== undefined) {
+      return `take|${takeId}|${ip}`;
+    }
+    return `ip|${ip}`;
   }
   if (token !== undefined) {
     const resolved = db.lookupToken(token);
@@ -305,12 +320,23 @@ function rateKey(
   return `ip|${ip}`;
 }
 
-/** Extract the take id from the take-scoped route paths (null otherwise). */
+/**
+ * Extract and canonicalize the take id from the take-scoped route paths
+ * (null otherwise). Percent-encoding variants decode to the same id;
+ * malformed encodings fall back to the raw segment (never throws — the
+ * existence check then routes them to the shared IP bucket).
+ */
 function takeIdForRateKey(pathname: string): string | null {
   const match = /^\/api\/takes\/([^/]+)(?:\/(?:chunk|heartbeat|finish|delete-request))?$/.exec(
     pathname,
   );
-  return match === null ? null : match[1];
+  if (match === null) return null;
+  const raw = match[1];
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
 }
 
 /**
@@ -995,21 +1021,40 @@ function isApiPath(pathname: string): boolean {
  * minute. A swept interval prunes expired keys so long-tail visitors
  * don't accumulate; the interval is unref'd so it never keeps the
  * process alive. Rejected requests are not counted — the window slides
- * on allowed hits only.
+ * on allowed hits only. A max-entries belt (10k keys) sweeps expired
+ * keys first and evicts the oldest insertion key if still full, so even
+ * a path that mints legitimate new keys cannot grow memory without bound.
  */
-class RateLimiter {
+export const MAX_RATE_LIMIT_KEYS = 10_000;
+
+export class RateLimiter {
   private readonly hits = new Map<string, number[]>();
 
   constructor(
     private readonly limit: number,
     private readonly windowMs: number,
+    private readonly maxKeys: number = MAX_RATE_LIMIT_KEYS,
   ) {
     const sweeper = setInterval(() => this.sweep(), this.windowMs);
     sweeper.unref();
   }
 
+  /** Number of live bucket keys (diagnostics/tests). */
+  size(): number {
+    return this.hits.size;
+  }
+
   /** Records a hit unless the key is over its limit; false = over. */
   allow(key: string, now = Date.now()): boolean {
+    if (!this.hits.has(key) && this.hits.size >= this.maxKeys) {
+      this.sweep(now);
+      if (this.hits.size >= this.maxKeys) {
+        const oldest = this.hits.keys().next().value;
+        if (oldest !== undefined) {
+          this.hits.delete(oldest);
+        }
+      }
+    }
     const fresh = (this.hits.get(key) ?? []).filter((t) => now - t < this.windowMs);
     this.hits.set(key, fresh);
     if (fresh.length >= this.limit) {
@@ -1019,8 +1064,7 @@ class RateLimiter {
     return true;
   }
 
-  private sweep(): void {
-    const now = Date.now();
+  private sweep(now = Date.now()): void {
     for (const [key, stamps] of this.hits) {
       const fresh = stamps.filter((t) => now - t < this.windowMs);
       if (fresh.length === 0) {

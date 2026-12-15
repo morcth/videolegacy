@@ -588,7 +588,12 @@ export function createPipeline(deps: PipelineDeps): Pipeline {
       const link = await drive.shareLink(archiveRemote);
       db.setTakeWatchUrl(takeId, link);
     } catch (err) {
-      db.recordEvent(takeId, "failed-share", errText(err));
+      // A share failure during a normalize retry is a FAILED ATTEMPT of
+      // the retry, not the primary pipeline's terminal failed-share: record
+      // a non-blocking event so the take stays a normalize-retry candidate
+      // (next tick re-runs the share step) and the existing
+      // MAX_NORMALIZE_RETRIES cap bounds the attempts.
+      db.recordEvent(takeId, "normalize-retry-share-failed", errText(err));
       return;
     }
     db.recordEvent(takeId, "normalize-retry-succeeded", archiveRemote);

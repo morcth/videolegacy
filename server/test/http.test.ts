@@ -10,7 +10,7 @@ import { loadConfig } from "../src/config.js";
 import type { Config } from "../src/config.js";
 import { openDb } from "../src/db.js";
 import type { Db, Person } from "../src/db.js";
-import { createHttpServer } from "../src/http.js";
+import { createHttpServer, RateLimiter } from "../src/http.js";
 
 const ALPHABET = "023456789abcdefghjkmnpqrstuvwxyz";
 
@@ -30,6 +30,7 @@ interface Servers {
   adminServer: Server;
   publicUrl: string;
   adminUrl: string;
+  limiter: { size(): number };
 }
 
 type Fixture = Env & Servers;
@@ -72,7 +73,7 @@ async function startServers(
   dir: string,
   log?: (line: string) => void,
 ): Promise<Servers> {
-  const { publicServer, adminServer } = createHttpServer({
+  const { publicServer, adminServer, limiter } = createHttpServer({
     db,
     cfg: cfgFor(dir),
     dataDir: dir,
@@ -86,6 +87,7 @@ async function startServers(
       adminServer,
       publicUrl: `http://127.0.0.1:${publicPort}`,
       adminUrl: `http://127.0.0.1:${adminPort}`,
+      limiter,
     };
   } catch (err) {
     shutdownServer(publicServer);
@@ -525,6 +527,66 @@ test("error logger redacts ?token= query values (raw token never reaches the log
   );
 });
 
+test("unknown take ids fall back to the shared ip bucket (spam → 429) and never grow the limiter map", async () => {
+  await withServer(async (f) => {
+    let notFound = 0;
+    let limited = 0;
+    for (let i = 0; i < 61; i++) {
+      // Include a malformed percent-encoding to prove decode fallback never throws.
+      const id = i === 0 ? "bad%E0%A4%A" : `unknownTake00000${String(i).padStart(2, "0")}`;
+      const res = await get(`${f.publicUrl}/api/takes/${id}`);
+      if (res.status === 404) notFound++;
+      else if (res.status === 429) limited++;
+      else assert.fail(`unexpected status ${res.status} for ${id}`);
+    }
+    assert.equal(notFound, 60, "unknown takes 404 until the shared ip bucket fills");
+    assert.equal(limited, 1, "unknown-take spam hits the shared ip bucket and 429s");
+    assert.equal(f.limiter.size(), 1, "unknown-id spam mints no per-id limiter buckets");
+  });
+});
+
+test("percent-encoded variants of a KNOWN take id share one canonical take bucket", async () => {
+  await withServer(async (f) => {
+    seedTake(f.dir, {
+      id: "takeCanon0000001",
+      personId: f.person.id,
+      status: "saved",
+      startedAt: "2026-12-13T10:00:00.000Z",
+    });
+    // Three spellings of the same id: raw + two valid percent-encoding variants.
+    const paths = [
+      "/api/takes/takeCanon0000001",
+      "/api/takes/takeC%61non0000001",
+      "/api/takes/takeCanon%30%30%30%30%30%30%31",
+    ];
+    let limited = 0;
+    for (let i = 0; i < 61; i++) {
+      const res = await get(`${f.publicUrl}${paths[i % paths.length]}`);
+      if (res.status === 429) limited++;
+    }
+    assert.equal(limited, 1, "all encoding variants must drain ONE canonical take bucket");
+    assert.equal(f.limiter.size(), 1, "encoding variants collapse into one limiter key");
+  });
+});
+
+test("error logger redacts /r/<token> path tokens as well as ?token=", async () => {
+  const logs: string[] = [];
+  await withServer(
+    async (f) => {
+      const victim = f.db as unknown as { lookupToken: () => never };
+      victim.lookupToken = () => {
+        throw new Error("boom");
+      };
+      const res = await get(`${f.publicUrl}/r/${f.token}?x=1`);
+      assert.equal(res.status, 500);
+      const joined = logs.join("\n");
+      assert.ok(joined.includes("/r/[redacted]?x=1"), `expected redacted path, got: ${joined}`);
+      assert.ok(!joined.includes(f.token), "raw path token must not appear in logs");
+    },
+    { log: (line) => logs.push(line) },
+  );
+});
+
 test("statics serve from web/ with Content-Type by extension; missing files 404", async () => {
   await withServer(async (f) => {
     const page = await get(`${f.publicUrl}/index.html`);
@@ -613,4 +675,14 @@ test("takes survive a db close/reopen — the takes migration is additive and id
     env.db.close();
     rmSync(env.dir, { recursive: true, force: true });
   }
+});
+
+test("rate limiter max-entries belt evicts the oldest key instead of growing without bound", () => {
+  const limiter = new RateLimiter(60, 60_000, 2);
+  assert.equal(limiter.allow("a"), true);
+  assert.equal(limiter.allow("b"), true);
+  assert.equal(limiter.allow("c"), true);
+  assert.equal(limiter.size(), 2, "the belt caps live keys at maxKeys");
+  // The newest key is still usable; the newest keys are retained.
+  assert.equal(limiter.allow("c"), true);
 });

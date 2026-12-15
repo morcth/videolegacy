@@ -396,6 +396,49 @@ export interface EventRow {
 }
 
 /**
+ * The latest normalize-disposition event for a take (ordered by event id
+ * as stored): failed-normalize/stuck-normalize → "failed",
+ * normalize-retry-succeeded → "succeeded", normalize-retries-exhausted →
+ * "exhausted"; none → "none". Non-normalize failures and the
+ * non-terminal normalize-retry / normalize-retry-share-failed attempt
+ * markers are ignored here so reconcile and retry eligibility agree on
+ * the take's actual normalize state.
+ */
+export type NormalizeDisposition = "none" | "failed" | "succeeded" | "exhausted";
+
+export interface NormalizeDispositionState {
+  disposition: NormalizeDisposition;
+  kind: string | null;
+  at: string | null;
+}
+
+const NORMALIZE_DISPOSITION_KINDS: ReadonlySet<string> = new Set([
+  "failed-normalize",
+  "stuck-normalize",
+  "normalize-retry-succeeded",
+  "normalize-retries-exhausted",
+]);
+
+export function latestNormalizeDisposition(events: EventRow[]): NormalizeDispositionState {
+  let latest: EventRow | undefined;
+  for (const event of events) {
+    if (NORMALIZE_DISPOSITION_KINDS.has(event.kind)) {
+      latest = event;
+    }
+  }
+  if (latest === undefined) {
+    return { disposition: "none", kind: null, at: null };
+  }
+  if (latest.kind === "failed-normalize" || latest.kind === "stuck-normalize") {
+    return { disposition: "failed", kind: latest.kind, at: latest.at };
+  }
+  if (latest.kind === "normalize-retry-succeeded") {
+    return { disposition: "succeeded", kind: latest.kind, at: latest.at };
+  }
+  return { disposition: "exhausted", kind: latest.kind, at: latest.at };
+}
+
+/**
  * One delete request (Task 12, migration 9): the relative's ask to have a
  * take deleted. `status` is `open` or `handled` (operator bookkeeping —
  * the app itself has no delete path for takes). `person_name` is joined

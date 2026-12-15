@@ -12,6 +12,7 @@ import { isSafePersonName } from "./drive.js";
 import type { Notify } from "./notify.js";
 import { STUCK_PIPELINE_MS } from "./pipeline.js";
 import { Router } from "./router.js";
+import { redactTokenQuery } from "./redact.js";
 import { realClock, type Clock } from "./timers.js";
 
 /**
@@ -39,6 +40,8 @@ export interface AdminDeps {
   notify: Pick<Notify, "sendDigest">;
   /** Defaults to realClock; injected in tests for deterministic timestamps. */
   clock?: Clock;
+  /** Error/log sink; defaults to console.error. Tests inject a capture. */
+  log?: (line: string) => void;
 }
 
 export interface AdminPerson {
@@ -62,6 +65,7 @@ export function createAdminServer(deps: AdminDeps): Server {
   const cfg = deps.cfg;
   const notify = deps.notify;
   const clock = deps.clock ?? realClock;
+  const log = deps.log ?? console.error;
 
   const nowIso = (): string => new Date(clock.now()).toISOString();
 
@@ -297,8 +301,8 @@ export function createAdminServer(deps: AdminDeps): Server {
       }
       await route.handler(req, res, route.params);
     } catch (err) {
-      console.error(
-        `admin request failed: ${req.method} ${req.url ?? "/"}: ${
+      log(
+        `admin request failed: ${req.method} ${redactTokenQuery(req.url ?? "/")}: ${
           err instanceof Error ? err.stack : String(err)
         }`,
       );
