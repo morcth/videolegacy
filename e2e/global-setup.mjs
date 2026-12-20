@@ -47,62 +47,71 @@ export default async function globalSetup() {
   const dataDir = join(runDir, "data");
   const dbPath = join(runDir, "videolegacy.db");
   const driveDir = join(runDir, "drive");
-  mkdirSync(driveDir, { recursive: true });
-  // Portrait fake-camera feed for the viewport-fit spec: Chromium's
-  // --use-fake-device-for-media-stream default is 640×480 landscape, which
-  // never exercises the real phone's tall 9:16 preview. 360×640 is exact
-  // 9:16 with even dimensions and, because its height (640) is ≤ the app's
-  // ideal 720, Chromium's fake file capture delivers it natively (540×960
-  // gets crop-and-scaled to 540×720 by the captureConstraints 720-height
-  // ideal). Generated fresh into the run dir, never the repo.
   const portraitFeed = join(runDir, "portrait-feed.y4m");
-  const feedGen = ffmpeg([
-    "-hide_banner", "-loglevel", "error", "-y",
-    "-f", "lavfi", "-i", "testsrc=size=360x640:rate=15",
-    "-t", "6", "-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe", portraitFeed,
-  ]);
-  if (feedGen.error !== undefined || feedGen.status !== 0) {
-    throw new Error(
-      `e2e portrait feed generation failed: ${feedGen.stderr || String(feedGen.error)}`,
-    );
-  }
   const rcloneConfig = join(runDir, "rclone.conf");
-  const rclone = rcloneBinary();
-  const rcloneSetup = spawnSync(
-    rclone,
-    ["config", "create", "e2e", "alias", `remote=${driveDir}`],
-    { env: { ...process.env, RCLONE_CONFIG: rcloneConfig }, encoding: "utf8" },
-  );
-  if (rcloneSetup.error !== undefined || rcloneSetup.status !== 0) {
-    throw new Error(
-      `e2e rclone config create failed: ${rcloneSetup.stderr || String(rcloneSetup.error)}`,
-    );
-  }
-  // The local alias backend cannot create public links, which would force
-  // every e2e take into the failed-share terminal state. Wrap the real
-  // binary so only `rclone link` gets a deterministic synthetic URL; every
-  // other subcommand (version/copyto/lsjson/...) delegates to the real
-  // pinned rclone. This lets the reload spec assert the terminal `saved`
-  // disposition without changing production code.
   const rcloneWrapper = join(runDir, "rclone-e2e");
-  writeFileSync(
-    rcloneWrapper,
-    `#!/bin/sh\nif [ "$1" = "link" ]; then\n  printf '%s\\n' "https://drive.example/e2e-link"\n  exit 0\nfi\nexec '${rclone.replace(/'/g, "'\\''")}' "$@"\n`,
-  );
-  chmodSync(rcloneWrapper, 0o755);
-
-  // Seed via the real store: one person, one active link. The token is
-  // minted by Db.issueToken and only its sha256 is stored — the raw token
-  // rides the URL this returns, exactly as the admin flow will hand it out.
   const adminToken = "e2e-admin-token";
-  const { openDb } = await import(pathToFileURL(join(repoRoot, "dist/server/src/db.js")).href);
-  const db = openDb(dbPath, baseUrl, adminToken);
-  // The email exists so the identity ladder's code emails have somewhere
-  // to go (Task 8's e2e spec drives the wall's email-code flow).
-  const person = db.createPerson("Mom", "mom@example.com");
-  const { url } = db.issueToken(person.id);
-  db.close();
-  const token = url.slice(url.lastIndexOf("/") + 1);
+  let person;
+  let token;
+  try {
+    mkdirSync(driveDir, { recursive: true });
+    // Portrait fake-camera feed for the viewport-fit spec: Chromium's
+    // --use-fake-device-for-media-stream default is 640×480 landscape, which
+    // never exercises the real phone's tall 9:16 preview. 360×640 is exact
+    // 9:16 with even dimensions and, because its height (640) is ≤ the app's
+    // ideal 720, Chromium's fake file capture delivers it natively (540×960
+    // gets crop-and-scaled to 540×720 by the captureConstraints 720-height
+    // ideal). Generated fresh into the run dir, never the repo.
+    const feedGen = ffmpeg([
+      "-hide_banner", "-loglevel", "error", "-y",
+      "-f", "lavfi", "-i", "testsrc=size=360x640:rate=15",
+      "-t", "6", "-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe", portraitFeed,
+    ]);
+    if (feedGen.error !== undefined || feedGen.status !== 0) {
+      throw new Error(
+        `e2e portrait feed generation failed: ${feedGen.stderr || String(feedGen.error)}`,
+      );
+    }
+    const rclone = rcloneBinary();
+    const rcloneSetup = spawnSync(
+      rclone,
+      ["config", "create", "e2e", "alias", `remote=${driveDir}`],
+      { env: { ...process.env, RCLONE_CONFIG: rcloneConfig }, encoding: "utf8" },
+    );
+    if (rcloneSetup.error !== undefined || rcloneSetup.status !== 0) {
+      throw new Error(
+        `e2e rclone config create failed: ${rcloneSetup.stderr || String(rcloneSetup.error)}`,
+      );
+    }
+    // The local alias backend cannot create public links, which would force
+    // every e2e take into the failed-share terminal state. Wrap the real
+    // binary so only `rclone link` gets a deterministic synthetic URL; every
+    // other subcommand (version/copyto/lsjson/...) delegates to the real
+    // pinned rclone. This lets the reload spec assert the terminal `saved`
+    // disposition without changing production code.
+    writeFileSync(
+      rcloneWrapper,
+      `#!/bin/sh\nif [ "$1" = "link" ]; then\n  printf '%s\\n' "https://drive.example/e2e-link"\n  exit 0\nfi\nexec '${rclone.replace(/'/g, "'\\''")}' "$@"\n`,
+    );
+    chmodSync(rcloneWrapper, 0o755);
+
+    // Seed via the real store: one person, one active link. The token is
+    // minted by Db.issueToken and only its sha256 is stored — the raw token
+    // rides the URL this returns, exactly as the admin flow will hand it out.
+    const { openDb } = await import(pathToFileURL(join(repoRoot, "dist/server/src/db.js")).href);
+    const db = openDb(dbPath, baseUrl, adminToken);
+    // The email exists so the identity ladder's code emails have somewhere
+    // to go (Task 8's e2e spec drives the wall's email-code flow).
+    person = db.createPerson("Mom", "mom@example.com");
+    const { url } = db.issueToken(person.id);
+    db.close();
+    token = url.slice(url.lastIndexOf("/") + 1);
+  } catch (err) {
+    // Setup failed before the server/teardown existed: remove the temp
+    // run dir (including any partial y4m) before rethrowing loudly.
+    rmSync(runDir, { recursive: true, force: true });
+    throw err;
+  }
 
   const server = spawn(process.execPath, [serverEntry], {
     cwd: repoRoot,
@@ -147,6 +156,7 @@ export default async function globalSetup() {
     await waitForHealth(`${baseUrl}/api/health`);
   } catch (err) {
     await stopServer(server);
+    rmSync(runDir, { recursive: true, force: true });
     throw new Error(
       `e2e server never became healthy at ${baseUrl}: ${err instanceof Error ? err.message : String(err)}
 server output:

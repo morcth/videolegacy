@@ -749,13 +749,13 @@ test("viewport fit: a portrait feed on a phone viewport records the full feed an
       `--use-file-for-fake-video-capture=${rt.portraitFeed}`,
     ],
   });
-  const context = await browser.newContext({
-    viewport: { width: 390, height: 844 },
-    isMobile: true,
-    hasTouch: true,
-  });
-  const page = await context.newPage();
   try {
+    const context = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      isMobile: true,
+      hasTouch: true,
+    });
+    const page = await context.newPage();
     let takeId = "";
     await page.route(CHUNK_URL, async (route) => {
       takeId = takeIdFromChunkUrl(route.request().url());
@@ -881,6 +881,17 @@ test("viewport fit: a portrait feed on a phone viewport records the full feed an
     // A shorter landscape phone (568×320 class): same fit contract.
     await page.setViewportSize({ width: 568, height: 320 });
     await assertFits(320, "landscape-short");
+
+    // Compound conditional-banner state at 568×320: the saving note AND the
+    // 58-minute cap warning both visible (headless never shows either: no
+    // wake lock and no 58-minute take). The conditionals can only scroll
+    // inside their own text region — they must never evict the stop button
+    // or make the page itself scroll.
+    await page.evaluate(() => {
+      document.getElementById("saving-note").hidden = false;
+      document.getElementById("cap-warning").hidden = false;
+    });
+    await assertFits(320, "landscape-short-compound");
 
     await page.click("#stop-button");
     await expect(page.locator("#state-saved")).toBeVisible();

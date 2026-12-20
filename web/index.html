@@ -174,9 +174,13 @@
        main's padding tightens only while the recording state is showing,
        the frame takes a capped share of the viewport and shrinks instead of
        pushing the controls below the fold, and the preview still crops the
-       portrait feed inside its definite box (object-fit: cover). The saved
-       file keeps the feed's full dimensions — the crop is display-only.
-       Other screens keep their normal layout. */
+       portrait feed inside its definite box (object-fit: cover). The timer
+       and stop button are fixed; the intermediate note/warning block is the
+       one shrinkable region, scrolling internally if the conditional
+       #saving-note + #cap-warning compound state exceeds the available
+       space, so the stop button can never be evicted. The saved file keeps
+       the feed's full dimensions — the crop is display-only. Other screens
+       keep their normal layout. */
     @media (orientation: landscape) and (max-height: 700px) {
       main:has(#state-recording:not([hidden])) {
         padding-top: 0.5rem;
@@ -212,7 +216,18 @@
         line-height: 1.15;
         margin: 0;
       }
-      #state-recording > :not(.frame) { flex: 0 0 auto; }
+      #state-recording > #elapsed,
+      #state-recording > #stop-button,
+      #state-recording > p { flex: 0 0 auto; }
+      #state-recording > .recording-notes {
+        flex: 1 1 auto;
+        min-height: 0;
+        /* max-content caps flex-grow at the notes' natural height so the
+           normal state stays visually identical; flex-shrink still lets the
+           region narrow and scroll internally when both conditionals show. */
+        max-height: max-content;
+        overflow: auto;
+      }
       #stop-button { margin: 0.15rem 0; }
     }
     .badge {
@@ -329,9 +344,11 @@
         <canvas id="waveform" width="640" height="140" hidden></canvas>
       </div>
       <div id="elapsed">0:00</div>
-      <p class="quiet center">Your story is saving as you go.</p>
-      <p id="saving-note" class="quiet center" hidden>Your story is still saving… (it will wait)</p>
-      <p id="cap-warning" class="warning" hidden>Two minutes left — let's continue in a new video after this one.</p>
+      <div class="recording-notes">
+        <p class="quiet center">Your story is saving as you go.</p>
+        <p id="saving-note" class="quiet center" hidden>Your story is still saving… (it will wait)</p>
+        <p id="cap-warning" class="warning" hidden>Two minutes left — let's continue in a new video after this one.</p>
+      </div>
       <p class="center"><span id="wake-badge" class="badge" hidden>Keeping your screen awake</span></p>
       <button id="stop-button" class="primary">⏹&nbsp; I'm finished</button>
     </section>
