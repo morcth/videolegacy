@@ -887,11 +887,37 @@ test("viewport fit: a portrait feed on a phone viewport records the full feed an
     // wake lock and no 58-minute take). The conditionals can only scroll
     // inside their own text region — they must never evict the stop button
     // or make the page itself scroll.
-    await page.evaluate(() => {
-      document.getElementById("saving-note").hidden = false;
-      document.getElementById("cap-warning").hidden = false;
-    });
-    await assertFits(320, "landscape-short-compound");
+    //
+    // The page's 250 ms onTick re-hides #saving-note from its buffered
+    // bytes, so a tick landing between forcing and measuring would silently
+    // weaken the pin to cap-warning-only. Force both, verify both are
+    // visible before AND after the measurement, and retry up to 3 times;
+    // if the forced state cannot be held, fail loudly.
+    const assertCompoundStateHolds = async () => {
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        const forced = await page.evaluate(() => {
+          const saving = document.getElementById("saving-note");
+          const cap = document.getElementById("cap-warning");
+          saving.hidden = false;
+          cap.hidden = false;
+          return {
+            saving: !saving.hidden && saving.getClientRects().length > 0,
+            cap: !cap.hidden && cap.getClientRects().length > 0,
+          };
+        });
+        if (!forced.saving || !forced.cap) continue;
+        await assertFits(320, "landscape-short-compound");
+        const stillVisible = await page.evaluate(() => ({
+          saving: !document.getElementById("saving-note").hidden,
+          cap: !document.getElementById("cap-warning").hidden,
+        }));
+        if (stillVisible.saving && stillVisible.cap) return;
+      }
+      throw new Error(
+        "landscape-short-compound: could not hold #saving-note and #cap-warning visible for the measurement window",
+      );
+    };
+    await assertCompoundStateHolds();
 
     await page.click("#stop-button");
     await expect(page.locator("#state-saved")).toBeVisible();
