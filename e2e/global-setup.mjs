@@ -28,7 +28,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createServer as createTcpServer } from "node:net";
-import { rcloneBinary } from "./dev-host-env.mjs";
+import { ffmpeg, rcloneBinary } from "./dev-host-env.mjs";
 
 const e2eDir = fileURLToPath(new URL(".", import.meta.url));
 const repoRoot = join(e2eDir, "..");
@@ -48,6 +48,24 @@ export default async function globalSetup() {
   const dbPath = join(runDir, "videolegacy.db");
   const driveDir = join(runDir, "drive");
   mkdirSync(driveDir, { recursive: true });
+  // Portrait fake-camera feed for the viewport-fit spec: Chromium's
+  // --use-fake-device-for-media-stream default is 640×480 landscape, which
+  // never exercises the real phone's tall 9:16 preview. 360×640 is exact
+  // 9:16 with even dimensions and, because its height (640) is ≤ the app's
+  // ideal 720, Chromium's fake file capture delivers it natively (540×960
+  // gets crop-and-scaled to 540×720 by the captureConstraints 720-height
+  // ideal). Generated fresh into the run dir, never the repo.
+  const portraitFeed = join(runDir, "portrait-feed.y4m");
+  const feedGen = ffmpeg([
+    "-hide_banner", "-loglevel", "error", "-y",
+    "-f", "lavfi", "-i", "testsrc=size=360x640:rate=15",
+    "-t", "6", "-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe", portraitFeed,
+  ]);
+  if (feedGen.error !== undefined || feedGen.status !== 0) {
+    throw new Error(
+      `e2e portrait feed generation failed: ${feedGen.stderr || String(feedGen.error)}`,
+    );
+  }
   const rcloneConfig = join(runDir, "rclone.conf");
   const rclone = rcloneBinary();
   const rcloneSetup = spawnSync(
@@ -146,6 +164,8 @@ ${serverLog.join("")}`,
     dbPath,
     driveDir,
     mirrorDir: join(dataDir, "mirror"),
+    portraitFeed,
+    portraitFeedSize: { width: 360, height: 640 },
   });
   console.log(`[e2e] server ${baseUrl} (admin :${adminPort}) — data ${dataDir}, person "Mom", token ${token}`);
 

@@ -5,9 +5,9 @@
  * and mic; MediaRecorder produces a real container, so ffprobe verifies
  * the take file the way the Task-9 pipeline will.
  *
- * Eight specs — the plan's Task 7 three, the two pilot findings, the
- * identity-ladder wall, the final-review unload/double-tap spec, and the
- * admin browser smoke:
+ * Nine specs — the plan's Task 7 three, the two pilot findings, the
+ * identity-ladder wall, the final-review unload/double-tap spec, the
+ * admin browser smoke, and the viewport-fit reproduction:
  *
  *  1. full flow — greeting → 3 s recording → stop → chunked PUTs ≤ 15 MB
  *     (I5) → one intact file under <dataDir>/takes/ (ffprobe: valid
@@ -35,14 +35,20 @@
  *     exactly one take; a literal reload mid-recording reaches terminal
  *     `saved` with an ffprobe-valid file (real closing moov when MP4);
  *  8. admin browser smoke: header-loaded admin page adds a person, toggles
- *     the device_wall tunable, and has the distinct Revoke-only control.
+ *     the device_wall tunable, and has the distinct Revoke-only control;
+ *  9. viewport fit (the owner's real-phone demo): with a portrait 360×640
+ *     fake camera feed, the recording view fits a 390×844 phone with no
+ *     page scroll and the stop button/timer/hint on-screen — in both
+ *     portrait and short landscape — while the recorded file keeps the
+ *     feed's full 360×640 dimensions (the preview's cover crop is
+ *     display-only).
  */
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import Database from "better-sqlite3";
-import { test, expect } from "playwright/test";
-import { ffprobe } from "./dev-host-env.mjs";
+import { chromium, test, expect } from "playwright/test";
+import { devHostBrowserEnv, ffprobe } from "./dev-host-env.mjs";
 
 const repoRoot = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 
@@ -724,5 +730,161 @@ test("admin smoke: header-loaded page adds a person, toggles device_wall, and ex
     ).toContainText("(revoked)");
   } finally {
     await context.close();
+  }
+});
+
+test("viewport fit: a portrait feed on a phone viewport records the full feed and keeps every control on-screen", async () => {
+  test.setTimeout(120_000);
+  const rt = runtime();
+  const token = await freshLink(rt);
+
+  // Own Chromium instance with the portrait y4m feed: the shared top-level
+  // browser keeps its default landscape 640×480 fake camera so the other
+  // eight specs run exactly as before.
+  const browser = await chromium.launch({
+    env: { ...process.env, ...devHostBrowserEnv() },
+    args: [
+      "--use-fake-device-for-media-stream",
+      "--use-fake-ui-for-media-stream",
+      `--use-file-for-fake-video-capture=${rt.portraitFeed}`,
+    ],
+  });
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true,
+  });
+  const page = await context.newPage();
+  try {
+    let takeId = "";
+    await page.route(CHUNK_URL, async (route) => {
+      takeId = takeIdFromChunkUrl(route.request().url());
+      await route.continue();
+    });
+
+    const waitForFeedDims = async () => {
+      await expect
+        .poll(
+          async () =>
+            page.evaluate(() => {
+              const v = document.getElementById("preview");
+              return v && v.videoWidth > 0 ? `${v.videoWidth}x${v.videoHeight}` : "";
+            }),
+          { timeout: 15_000 },
+        )
+        .toBe("360x640");
+    };
+
+    const assertFits = async (viewportHeight: number, label: string) => {
+      const stop = await page.locator("#stop-button").boundingBox();
+      expect(stop, `${label}: stop button rendered`).not.toBeNull();
+      expect(
+        stop.y + stop.height,
+        `${label}: stop button extends below the viewport`,
+      ).toBeLessThanOrEqual(viewportHeight + 1);
+      expect(stop.y, `${label}: stop button above the viewport`).toBeGreaterThanOrEqual(-1);
+
+      const scroll = await page.evaluate(() => ({
+        scrollHeight: document.scrollingElement.scrollHeight,
+        innerHeight: window.innerHeight,
+      }));
+      expect(scroll.innerHeight, `${label}: viewport height`).toBe(viewportHeight);
+      expect(
+        scroll.scrollHeight,
+        `${label}: recording page must not scroll vertically`,
+      ).toBeLessThanOrEqual(scroll.innerHeight + 1);
+
+      const hint = page.locator("#state-recording p", {
+        hasText: "Your story is saving as you go.",
+      });
+      for (const [name, locator] of [
+        ["timer #elapsed", page.locator("#elapsed")],
+        ["saving hint", hint],
+      ]) {
+        const box = await locator.boundingBox();
+        expect(box, `${label}: ${name} rendered`).not.toBeNull();
+        expect(box.y, `${label}: ${name} above the viewport`).toBeGreaterThanOrEqual(-1);
+        expect(
+          box.y + box.height,
+          `${label}: ${name} extends below the viewport`,
+        ).toBeLessThanOrEqual(viewportHeight + 1);
+      }
+    };
+
+    await page.goto(`${rt.baseUrl}/r/${token}`);
+    await page.click("#record-video");
+    await expect(page.locator("#state-recording")).toBeVisible();
+    await waitForFeedDims();
+
+    await assertFits(844, "portrait");
+    const frame = await page.locator("#state-recording .frame").boundingBox();
+    expect(frame, "portrait: preview frame rendered").not.toBeNull();
+    expect(
+      frame.height / 844,
+      "portrait: preview band should be about 45–65% of the viewport height",
+    ).toBeGreaterThanOrEqual(0.45);
+    expect(frame.height / 844).toBeLessThanOrEqual(0.65);
+
+    // A shorter portrait phone: the clamp must leave the controls their
+    // space instead of letting the frame push them off-screen.
+    await page.setViewportSize({ width: 360, height: 640 });
+    await assertFits(640, "portrait-short");
+    await page.setViewportSize({ width: 390, height: 844 });
+
+    // Finish the take and wait for the pipeline: the recorded stream must
+    // keep the feed's full dimensions even though the preview crops it.
+    await page.click("#stop-button");
+    await expect(page.locator("#state-saved")).toBeVisible();
+    expect(takeId).not.toBe("");
+    await expect
+      .poll(
+        async () => {
+          const res = await fetch(`${rt.baseUrl}/api/takes/${takeId}`);
+          return (await res.json()).status;
+        },
+        { timeout: 15_000 },
+      )
+      .toBe("saved");
+    const takeFile = join(rt.dataDir, "takes", takeId);
+    expect(existsSync(takeFile), `take file ${takeFile} is missing`).toBe(true);
+
+    const probeDims = (file: string) => {
+      const probe = ffprobe([
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=width,height",
+        "-of", "json",
+        file,
+      ]);
+      expect(probe.status, `ffprobe stderr: ${probe.stderr}`).toBe(0);
+      const stream = JSON.parse(probe.stdout).streams[0];
+      return { width: Number(stream.width), height: Number(stream.height) };
+    };
+    const feedDims = probeDims(rt.portraitFeed);
+    const recordedDims = probeDims(takeFile);
+    expect(feedDims).toEqual(rt.portraitFeedSize);
+    expect(
+      recordedDims,
+      "recorded video dimensions must equal the full camera feed (preview crop is display-only)",
+    ).toEqual(feedDims);
+
+    // Landscape phone: the recording view fits there too (no scroll,
+    // controls on-screen).
+    await page.click("#record-another");
+    await expect(page.locator("#state-greeting")).toBeVisible();
+    await page.setViewportSize({ width: 844, height: 390 });
+    await page.click("#record-video");
+    await expect(page.locator("#state-recording")).toBeVisible();
+    await waitForFeedDims();
+    await assertFits(390, "landscape");
+
+    // A shorter landscape phone (568×320 class): same fit contract.
+    await page.setViewportSize({ width: 568, height: 320 });
+    await assertFits(320, "landscape-short");
+
+    await page.click("#stop-button");
+    await expect(page.locator("#state-saved")).toBeVisible();
+  } finally {
+    await browser.close();
   }
 });

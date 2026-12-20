@@ -19,6 +19,8 @@ import { spawnSync } from "node:child_process";
 export const FFAPT_ROOT = "/tmp/ffapt";
 /** ffprobe from the extraction (needs FFAPT_LD_LIBRARY_PATH to execute). */
 export const FFAPT_BIN = `${FFAPT_ROOT}/extract/usr/bin/ffprobe`;
+/** ffmpeg from the extraction (the y4m feed generator on the dev host). */
+export const FFAPT_FFMPEG_BIN = `${FFAPT_ROOT}/extract/usr/bin/ffmpeg`;
 
 /**
  * The shared-library path the extracted binaries (and Chromium) need —
@@ -104,6 +106,32 @@ export function ffprobe(args) {
   if (res.error !== undefined) {
     throw new Error(
       "no ffprobe: not on PATH and no /tmp/ffapt extraction — " +
+        "run scripts/e2e-env.sh to re-create the dev-host environment",
+    );
+  }
+  return res;
+}
+
+/**
+ * Run ffmpeg with the same PATH-first → dev-host-extraction fallback as
+ * ffprobe. Used by globalSetup to generate the portrait fake-camera y4m
+ * feed; never depends on a repo artifact.
+ *
+ * @param {string[]} args
+ * @returns {{ status: number | null, stdout: string, stderr: string }}
+ */
+export function ffmpeg(args) {
+  let res = spawnSync("ffmpeg", args, { encoding: "utf8" });
+  if (res.error === undefined) {
+    return res; // found on PATH — its exit code is the honest result
+  }
+  res = spawnSync(FFAPT_FFMPEG_BIN, args, {
+    encoding: "utf8",
+    env: { ...process.env, LD_LIBRARY_PATH: FFAPT_LD_LIBRARY_PATH },
+  });
+  if (res.error !== undefined) {
+    throw new Error(
+      "no ffmpeg: not on PATH and no /tmp/ffapt extraction — " +
         "run scripts/e2e-env.sh to re-create the dev-host environment",
     );
   }
