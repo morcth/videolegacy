@@ -18,6 +18,7 @@
 #
 # Throwaway state only: isolated compose project `videolegacy-verify`,
 # dynamic loopback ports, temp env dir; `compose down -v` in the trap.
+# SIGPIPE/pipefail hygiene (2026-12-21 report): never pipe into grep -q (early exit kills the producer); use here-strings or drain-through grep, pinned by a capacity self-test + source scan below.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -44,6 +45,18 @@ fail() {
   fi
   exit 1
 }
+
+# --- check hygiene (SIGPIPE/pipefail) --------------------------------------
+echo "verify: check hygiene (SIGPIPE/pipefail)"
+# Prove, on whatever host runs this script, that both grep shapes used by the
+# content checks are safe under `set -o pipefail` even for input far beyond
+# any pipe capacity, then scan for any remaining early-exit grep -q pipeline.
+hygiene_input="$(printf 'content-type: text/javascript; charset=utf-8\n'; head -c 4000000 /dev/zero | tr '\0' 'x')"
+grep -q 'content-type: text/javascript' <<<"$hygiene_input" || fail "hygiene: here-string grep -q shape is not pipefail-safe"
+printf '%s' "$hygiene_input" | grep 'content-type: text/javascript' > /dev/null || fail "hygiene: drain-through grep (no -q) shape is not pipefail-safe"
+if grep -nE '\|[[:space:]]*grep[^|]*-q' "$ROOT/deploy/verify.sh" > /dev/null; then
+  fail "a producer-piped grep -q pipeline remains in verify.sh (SIGPIPE under pipefail)"
+fi
 
 free_port() {
   node -e 'const net=require("node:net");const s=net.createServer();s.listen(0,"127.0.0.1",()=>{const p=s.address().port;s.close(()=>console.log(p));});'
@@ -237,7 +250,7 @@ fi
 # on the stack network.
 NETWORK="${PROJECT}_default"
 if ! docker run --rm --network "$NETWORK" --entrypoint curl videolegacy-server:local \
-  -fsS --max-time 5 http://server:8080/api/health | grep -qx '{"ok":true}'; then
+  -fsS --max-time 5 http://server:8080/api/health | grep -x '{"ok":true}' > /dev/null; then
   fail "http://server:8080/api/health (cloudflared ingress target) did not answer from the compose network"
 fi
 echo "verify: /api/health -> $health"
@@ -251,10 +264,10 @@ fi
 
 # --- runtime tools in the image -------------------------------------------
 "${COMPOSE[@]}" exec -T server ffmpeg -version >/dev/null 2>&1 || fail "ffmpeg missing in image"
-"${COMPOSE[@]}" exec -T server sh -c 'ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libx264' \
+"${COMPOSE[@]}" exec -T server sh -c 'ffmpeg -hide_banner -encoders 2>/dev/null | grep libx264 > /dev/null' \
   || fail "ffmpeg in image lacks libx264 encoder"
 "${COMPOSE[@]}" exec -T server rclone version >/dev/null 2>&1 || fail "rclone missing in image"
-if ! "${COMPOSE[@]}" exec -T server rclone listremotes 2>/dev/null | grep -qx 'verify:'; then
+if ! "${COMPOSE[@]}" exec -T server rclone listremotes 2>/dev/null | grep -x 'verify:' > /dev/null; then
   fail "throwaway local rclone remote (env-configured) is not visible in the container"
 fi
 
@@ -266,16 +279,16 @@ person_json="$("${COMPOSE[@]}" exec -T server curl -fsS \
 person_url="$(node -e 'const j=JSON.parse(process.argv[1]); if(!j.url) process.exit(2); process.stdout.write(j.url);' "$person_json")" \
   || fail "admin POST /api/people returned no url: $person_json"
 page="$("${COMPOSE[@]}" exec -T server curl -fsS "$person_url")" || fail "GET $person_url failed"
-if ! printf '%s' "$page" | grep -q '<title>Family Stories</title>' || ! printf '%s' "$page" | grep -q '/recorder.js'; then
+if ! grep -q '<title>Family Stories</title>' <<<"$page" || ! grep -q '/recorder.js' <<<"$page"; then
   fail "GET /r/:token did not serve web/index.html (dist<->web layout broken)"
 fi
 headers="$("${COMPOSE[@]}" exec -T server curl -fsS -D - "http://127.0.0.1:8080/recorder.js")" \
   || fail "GET /recorder.js failed"
-if ! printf '%s' "$headers" | grep -qi '^content-type: text/javascript'; then
+if ! grep -qi '^content-type: text/javascript' <<<"$headers"; then
   fail "GET /recorder.js content-type is not text/javascript"
 fi
-printf '%s' "$headers" | grep -q 'createUploadQueue' || fail "/recorder.js did not serve recorder.js"
-"${COMPOSE[@]}" exec -T server curl -fsS "http://127.0.0.1:8080/upload-queue.js" | grep -q 'createUploadQueue' \
+grep -q 'createUploadQueue' <<<"$headers" || fail "/recorder.js did not serve recorder.js"
+"${COMPOSE[@]}" exec -T server curl -fsS "http://127.0.0.1:8080/upload-queue.js" | grep 'createUploadQueue' > /dev/null \
   || fail "GET /upload-queue.js did not serve upload-queue.js"
 
 echo "verify: PASS (compose config, build, health, /r/ page + statics, image tools, ingress isolation)"
